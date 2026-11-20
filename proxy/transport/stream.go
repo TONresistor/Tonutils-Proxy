@@ -7,9 +7,14 @@ import (
 )
 
 type payloadStream struct {
+	touch      func()
 	nextOffset int
+	nextSeqno  int32
+	Tunnel     bool
 	Data       io.ReadCloser
 	ValidTill  time.Time
+	onFinish   func(error)
+	queries    *tunnelQueryQueue
 
 	mx sync.Mutex
 }

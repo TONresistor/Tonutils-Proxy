@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/xssnick/tonutils-proxy/resolver"
 )
@@ -95,4 +96,19 @@ func TestENSContenthashRouting(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestIncompleteTONResponseAbortsHTTPStream(t *testing.T) {
+	previous := client
+	t.Cleanup(func() { client = previous })
+	client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))}, nil
+	})}
+	recorder := httptest.NewRecorder()
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler || recorder.Code != http.StatusOK {
+			t.Fatalf("truncated response: status=%d panic=%v", recorder.Code, got)
+		}
+	}()
+	(&proxy{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://test.ton/", nil))
 }
