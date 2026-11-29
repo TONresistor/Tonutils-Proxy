@@ -2,10 +2,8 @@ package transport
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,124 +14,70 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 )
 
-func pendingConnectFixture(t *testing.T) (*quicFixture, *quicConnection, *quic.Peer, *Tunnel, Request, context.CancelFunc) {
+func pendingConnectFixture(t *testing.T, rejectUpload bool) (*quicFixture, *quicConnection, *Tunnel, context.CancelFunc) {
 	t.Helper()
-	f := newQUICFixture(t, 3, true)
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityPushUpload, true)
 	if _, err := f.request("GET", nil); err != nil {
 		t.Fatal(err)
 	}
 	c := f.ready(t)
-	waitForQUIC(t, func() bool { return c.inFlight.Load() == 0 })
 	peer := <-f.serverPeers
-	requests := make(chan Request, 1)
+	uploadStarted := make(chan struct{})
 	peer.SetQueryHandler(func(ctx context.Context, data []byte) ([]byte, error) {
 		var query any
 		if err := parseQUICAnswer(data, &query); err != nil {
 			return nil, err
 		}
-		switch req := query.(type) {
+		switch query.(type) {
+		case PushRequest:
+			return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200}, true)
 		case Request:
-			if req.Method == "CONNECT" {
-				requests <- req
-				return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200, NoPayload: false}, true)
-			}
 			return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200, NoPayload: true}, true)
+		case PushPayloadPart:
+			close(uploadStarted)
+			if rejectUpload {
+				return nil, fmt.Errorf("upload rejected")
+			}
 		case GetNextPayloadPart:
-			<-ctx.Done()
-			return nil, ctx.Err()
+		default:
+			return nil, fmt.Errorf("unexpected query %T", query)
 		}
-		return nil, fmt.Errorf("unexpected query %T", query)
+		<-ctx.Done()
+		return nil, ctx.Err()
 	})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tunnel, err := f.transport.Connect(ctx, f.host, "example.ton:443")
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tunnel.Close(); cancel() })
-	select {
-	case request := <-requests:
-		return f, c, peer, tunnel, request, cancel
-	case <-time.After(3 * time.Second):
-		t.Fatal("CONNECT did not reach the QUIC handler")
-		return nil, nil, nil, nil, Request{}, nil
+	if _, err := tunnel.Write([]byte("upload")); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func requireQUICQueryError(t *testing.T, ctx context.Context, result <-chan error) {
-	t.Helper()
 	select {
-	case err := <-result:
-		var timeout net.Error
-		if err == nil || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) || ctx.Err() != nil {
-			t.Fatalf("expected prompt stream error before caller deadline, got %v (ctx=%v)", err, ctx.Err())
-		}
+	case <-uploadStarted:
 	case <-ctx.Done():
-		t.Fatal("query waited for caller deadline")
+		t.Fatal("CONNECT upload did not reach QUIC peer")
 	}
+	return f, c, tunnel, cancel
 }
 
 func TestQUICConnectAsyncErrorCompletesPending(t *testing.T) {
-	f, c, peer, _, req, _ := pendingConnectFixture(t)
-	data, err := tl.Serialize(GetNextPayloadPart{ID: req.ID, Seqno: -1, MaxChunkSize: 1}, true)
-	if err != nil {
-		t.Fatal(err)
+	f, c, tunnel, _ := pendingConnectFixture(t, true)
+	if err := tunnel.CloseWrite(); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected prompt upload error, got %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() { _, err := peer.Query(ctx, data, 1024); result <- err }()
-	requireQUICQueryError(t, ctx, result)
-	waitForQUIC(t, func() bool { c.mx.Lock(); defer c.mx.Unlock(); return len(c.pending) == 0 })
 	waitForQUIC(t, func() bool { return c.inFlight.Load() == 0 })
-	f.transport.mx.RLock()
-	requests := len(f.transport.activeRequests)
-	f.transport.mx.RUnlock()
-	if requests != 0 {
-		t.Fatalf("CONNECT upload retained after error: %d", requests)
-	}
-	if _, err := f.request("GET", nil); err != nil {
-		t.Fatalf("GET on same peer: %v", err)
-	}
-	if c.failed.Load() {
-		t.Fatal("one stream error closed the shared peer")
+	if _, err := f.request("GET", nil); err != nil || c.failed.Load() {
+		t.Fatalf("shared peer unusable after one stream failed: %v", err)
 	}
 }
 
-func TestQUICConnectCloseCompletesActiveAndQueuedQueries(t *testing.T) {
+func TestQUICConnectCloseCompletesActiveStreams(t *testing.T) {
 	for _, mode := range []string{"close", "request cancel", "transport stop"} {
 		t.Run(mode, func(t *testing.T) {
-			f, c, peer, tunnel, req, cancelTunnel := pendingConnectFixture(t)
-			f.transport.mx.RLock()
-			stream := f.transport.activeRequests[hex.EncodeToString(req.ID)]
-			f.transport.mx.RUnlock()
-			if stream == nil {
-				t.Fatal("missing CONNECT upload")
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			send := func(seqno int32) <-chan error {
-				t.Helper()
-				data, err := tl.Serialize(GetNextPayloadPart{ID: req.ID, Seqno: seqno, MaxChunkSize: 1}, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				result := make(chan error, 1)
-				go func() { _, err := peer.Query(ctx, data, 1024); result <- err }()
-				return result
-			}
-			first := send(0)
-			waitForQUIC(t, func() bool {
-				stream.queries.mx.Lock()
-				defer stream.queries.mx.Unlock()
-				return len(stream.queries.pending) == 1 && len(stream.queries.ready) == 0
-			})
-			second := send(1)
-			waitForQUIC(t, func() bool {
-				stream.queries.mx.Lock()
-				defer stream.queries.mx.Unlock()
-				return len(stream.queries.pending) == 2
-			})
+			f, c, tunnel, cancelTunnel := pendingConnectFixture(t, false)
 			switch mode {
 			case "close":
 				_ = tunnel.Close()
@@ -142,16 +86,10 @@ func TestQUICConnectCloseCompletesActiveAndQueuedQueries(t *testing.T) {
 			case "transport stop":
 				f.transport.Stop()
 			}
-			requireQUICQueryError(t, ctx, first)
-			requireQUICQueryError(t, ctx, second)
-			waitForQUIC(t, func() bool { c.mx.Lock(); defer c.mx.Unlock(); return len(c.pending) == 0 })
 			waitForQUIC(t, func() bool { return c.inFlight.Load() == 0 })
 			if mode != "transport stop" {
-				if _, err := f.request("GET", nil); err != nil {
-					t.Fatalf("GET on same peer: %v", err)
-				}
-				if c.failed.Load() {
-					t.Fatal("CONNECT cancellation closed the shared peer")
+				if _, err := f.request("GET", nil); err != nil || c.failed.Load() {
+					t.Fatalf("shared peer unusable after CONNECT cancellation: %v", err)
 				}
 			}
 		})
@@ -173,8 +111,8 @@ func TestTunnelQueueCloseAndAdmission(t *testing.T) {
 				t.Errorf("unexpected completion error: %v", err)
 			}
 			queue.mx.Lock()
-			queue.mx.Unlock()
 			failed.Add(1)
+			queue.mx.Unlock()
 		}}
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -223,7 +161,7 @@ func TestQUICConnectCancellationDuringConstructionKeepsReferencesBalanced(t *tes
 				defer tr.Stop()
 				adapter := &quicClient{pending: make(map[string]chan quicResult), done: make(chan struct{})}
 				connection := &quicConnection{quicClient: adapter, peer: new(quic.Peer), transport: tr, owner: &quicOwner{key: "construction"}}
-				info := &rldpInfo{ActiveClient: &lifecycleTestRLDP{}, quicClient: connection, LastUsed: time.Now().Unix()}
+				info := &rldpInfo{ActiveClient: &lifecycleTestRLDP{}, quicClient: connection, capabilities: CapabilityPushUpload, LastUsed: time.Now().Unix()}
 				site := &siteInfo{Actor: info, LastSuccess: time.Now().Unix()}
 				tr.activeSites["example.ton"] = site
 				ctx, cancel := context.WithCancel(context.Background())

@@ -208,6 +208,7 @@ func (f *quicFixture) startQUIC(t *testing.T) {
 			return fmt.Errorf("unexpected QUIC client identity")
 		}
 		f.connections.Add(1)
+		var uploads sync.Map
 		peer.SetQueryHandler(func(ctx context.Context, payload []byte) ([]byte, error) {
 			var query any
 			if err := parseQUICAnswer(payload, &query); err != nil {
@@ -232,6 +233,36 @@ func (f *quicFixture) startQUIC(t *testing.T) {
 				if f.badAnswer.Load() {
 					return []byte{1, 2, 3}, nil
 				}
+			}
+			switch req := query.(type) {
+			case PushRequest:
+				f.quicRequests.Add(1)
+				chunks := make(chan PushPayloadPart)
+				uploads.Store(string(req.Request.ID), chunks)
+				defer uploads.Delete(string(req.Request.ID))
+				var body []byte
+				for {
+					select {
+					case part := <-chunks:
+						body = append(body, part.Data...)
+						if part.Last {
+							f.bodies.Store(string(req.Request.ID), body)
+							return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200, Reason: "OK"}, true)
+						}
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			case PushPayloadPart:
+				value, ready := uploads.Load(string(req.ID))
+				if ready && req.Seqno != uploadReadySequence {
+					select {
+					case value.(chan PushPayloadPart) <- req:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return tl.Serialize(UploadAck{Ready: ready}, true)
 			}
 			answer, err := f.answer(query, func(req GetNextPayloadPart) (part PayloadPart, err error) {
 				f.pulls.Add(1)
@@ -368,7 +399,7 @@ func (f *quicFixture) ready(t *testing.T) *quicConnection {
 }
 
 func TestQUICHTTPGetAndPost(t *testing.T) {
-	f := newQUICFixture(t, 3, true)
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityPushUpload, true)
 	if f.clientQUICSocket == nil {
 		t.Fatal("fixture must reserve its QUIC client socket")
 	}
@@ -398,8 +429,21 @@ func TestQUICHTTPGetAndPost(t *testing.T) {
 	if body, err := f.request(http.MethodPost, post); err != nil || !bytes.Equal(body, post) {
 		t.Fatalf("POST: %d bytes, %v", len(body), err)
 	}
-	if f.pulls.Load() < 2 || f.quicRequests.Load() != 2 || f.rldpRequests.Load() != 1 || f.capQueries.Load() != 1 || f.connections.Load() != 1 {
+	if f.pulls.Load() != 0 || f.quicRequests.Load() != 2 || f.rldpRequests.Load() != 1 || f.capQueries.Load() != 1 || f.connections.Load() != 1 {
 		t.Fatalf("pulls=%d QUIC=%d RLDP=%d probes=%d connections=%d", f.pulls.Load(), f.quicRequests.Load(), f.rldpRequests.Load(), f.capQueries.Load(), f.connections.Load())
+	}
+}
+
+func TestQUICUploadFallsBackBeforeSendingToLegacyPeer(t *testing.T) {
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC, true)
+	if _, err := f.request(http.MethodGet, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.ready(t)
+	body := []byte("legacy upload")
+	got, err := f.request(http.MethodPost, body)
+	if err != nil || !bytes.Equal(got, body) || f.quicRequests.Load() != 0 || f.rldpRequests.Load() != 2 {
+		t.Fatalf("POST: %q, %v, QUIC=%d RLDP=%d", got, err, f.quicRequests.Load(), f.rldpRequests.Load())
 	}
 }
 
@@ -570,58 +614,35 @@ func TestQUICSharedPeerSurvivesActiveIdleSweep(t *testing.T) {
 }
 
 func TestQUICConnectEchoAndHalfClose(t *testing.T) {
-	f := newQUICFixture(t, 3, true)
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityPushUpload, true)
 	if _, err := f.request(http.MethodGet, nil); err != nil {
 		t.Fatal(err)
 	}
 	c := f.ready(t)
 	peer := <-f.serverPeers
-	flowCtx, stopFlow := context.WithTimeout(context.Background(), 10*time.Second)
-	defer stopFlow()
 	parts := make(chan PayloadPart, 1)
-	failed := make(chan error, 1)
 	peer.SetQueryHandler(func(ctx context.Context, data []byte) ([]byte, error) {
 		var query any
 		if err := parseQUICAnswer(data, &query); err != nil {
 			return nil, err
 		}
 		switch req := query.(type) {
-		case Request:
-			if req.Method != "CONNECT" {
-				return nil, fmt.Errorf("unexpected method %s", req.Method)
+		case PushRequest:
+			if req.Request.Method != http.MethodConnect {
+				return nil, fmt.Errorf("unexpected method %s", req.Request.Method)
 			}
-			go func() {
-				for seq := int32(0); ; seq++ {
-					data, err := tl.Serialize(GetNextPayloadPart{ID: req.ID, Seqno: seq, MaxChunkSize: _ChunkSize}, true)
-					if err == nil {
-						data, err = peer.Query(flowCtx, data, _RLDPMaxAnswerSize)
-					}
-					if err != nil {
-						failed <- err
-						return
-					}
-					var part PayloadPart
-					if err = parseQUICAnswer(data, &part); err != nil {
-						failed <- err
-						return
-					}
-					select {
-					case parts <- part:
-					case <-flowCtx.Done():
-						return
-					}
-					if part.IsLast {
-						return
-					}
-				}
-			}()
-			return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200, NoPayload: false}, true)
+			return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200}, true)
+		case PushPayloadPart:
+			select {
+			case parts <- PayloadPart{Data: req.Data, IsLast: req.Last}:
+				return tl.Serialize(UploadAck{Ready: true}, true)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		case GetNextPayloadPart:
 			select {
 			case part := <-parts:
 				return tl.Serialize(part, true)
-			case err := <-failed:
-				return nil, err
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}

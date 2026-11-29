@@ -2,9 +2,10 @@ package transport
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -23,78 +24,62 @@ func (r *waitingUploadReader) Read(p []byte) (int, error) {
 	return r.ReadCloser.Read(p)
 }
 
-func TestQUICUploadPullCancellationReleasesStream(t *testing.T) {
-	for _, mode := range []string{"timeout", "sender cancel"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newQUICFixture(t, 3, true)
-			if _, err := f.request("GET", nil); err != nil {
-				t.Fatal(err)
+func TestQUICPushUploadCancellationReleasesBody(t *testing.T) {
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityPushUpload, true)
+	if _, err := f.request(http.MethodGet, nil); err != nil {
+		t.Fatal(err)
+	}
+	connection := f.ready(t)
+	peer := <-f.serverPeers
+	peer.SetQueryHandler(func(ctx context.Context, data []byte) ([]byte, error) {
+		var query any
+		if err := parseQUICAnswer(data, &query); err != nil {
+			return nil, err
+		}
+		switch query := query.(type) {
+		case PushRequest:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case PushPayloadPart:
+			if query.Seqno == uploadReadySequence {
+				return tl.Serialize(UploadAck{Ready: true}, true)
 			}
-			connection := f.ready(t)
-			peer := <-f.serverPeers
-			timeout := 150 * time.Millisecond
-			if mode == "sender cancel" {
-				timeout = 3 * time.Second
-			}
-			// Install the shortened deadline before publishing the handler.
-			adapter := &quicClient{peer: connection.peer, pending: make(map[string]chan quicResult), done: make(chan struct{}), queryTimeout: timeout}
-			adapter.setOnQueryContext(f.transport.dispatchQUICQuery(adapter))
-			connection.peer.SetQueryHandler(adapter.handleQuery)
-			defer adapter.disconnect()
-			body := newDataStreamer()
-			defer body.Close()
-			reader := &waitingUploadReader{ReadCloser: body, started: make(chan struct{})}
-			id := make([]byte, 32)
-			id[0] = 77
-			key := hex.EncodeToString(id)
-			f.transport.mx.Lock()
-			f.transport.activeRequests[key] = &payloadStream{Data: reader}
-			f.transport.mx.Unlock()
-			defer func() {
-				f.transport.mx.Lock()
-				delete(f.transport.activeRequests, key)
-				f.transport.mx.Unlock()
-			}()
-			wire, err := tl.Serialize(GetNextPayloadPart{ID: id, MaxChunkSize: 128}, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			result := make(chan error, 1)
-			go func() { _, err := peer.Query(ctx, wire, 1024); result <- err }()
-			select {
-			case <-reader.started:
-			case <-ctx.Done():
-				t.Fatal("upload read did not start")
-			}
-			if mode == "sender cancel" {
-				cancel()
-			}
-			select {
-			case err := <-result:
-				if err == nil || errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("body pull did not fail before the caller deadline: %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("canceled body pull kept the stream open")
-			}
-			select {
-			case <-body.closer:
-			case <-time.After(time.Second):
-				t.Fatal("canceled body pull retained the blocked upload reader")
-			}
-			waitForQUIC(t, func() bool {
-				adapter.mx.Lock()
-				defer adapter.mx.Unlock()
-				return len(adapter.pending) == 0
-			})
-			if _, err := f.request("GET", nil); err != nil {
-				t.Fatalf("shared peer unusable after canceled upload: %v", err)
-			}
-			if connection.failed.Load() || f.connections.Load() != 1 {
-				t.Fatal("one body pull closed or replaced the shared peer")
-			}
-		})
+		case Request:
+			return tl.Serialize(Response{StatusCode: http.StatusOK, NoPayload: true}, true)
+		}
+		return nil, fmt.Errorf("unexpected query %T", query)
+	})
+
+	body, writer := io.Pipe()
+	defer writer.Close()
+	reader := &waitingUploadReader{ReadCloser: body, started: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+f.host+"/", reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := f.transport.RoundTrip(request)
+		result <- err
+	}()
+	select {
+	case <-reader.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upload was not started")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled upload: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled upload was retained")
+	}
+	waitForQUIC(t, func() bool { return connection.inFlight.Load() == 0 })
+	if _, err := f.request(http.MethodGet, nil); err != nil || connection.failed.Load() {
+		t.Fatalf("shared peer unusable after canceled upload: %v", err)
 	}
 }

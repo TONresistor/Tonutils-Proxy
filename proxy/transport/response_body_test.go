@@ -138,7 +138,7 @@ func TestQUICResponseBodyReleasesFetch(t *testing.T) {
 }
 
 func TestPOSTResumesOnlyMissingResponsePart(t *testing.T) {
-	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityBodyResume, true)
+	f := newQUICFixture(t, CapabilityRLDP2|CapabilityQUIC|CapabilityBodyResume|CapabilityPushUpload, true)
 	if _, err := f.request(http.MethodGet, nil); err != nil {
 		t.Fatal(err)
 	}

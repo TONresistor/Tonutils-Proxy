@@ -533,7 +533,9 @@ func (t *Transport) EnableQUICTunnel(key ed25519.PrivateKey, framed net.PacketCo
 }
 
 func (t *Transport) serveQUIC(key ed25519.PrivateKey, conn net.PacketConn, framed bool) (*quic.Gateway, error) {
-	gate, err := quic.NewGateway(key)
+	limits := quic.DefaultLimits()
+	limits.MaxIncomingStreams = -1
+	gate, err := quic.NewGatewayWithLimits(limits, key)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -874,9 +876,6 @@ func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *r
 			t.mx.Unlock()
 
 			part, err := handleGetPart(req, stream)
-			if stream.touch != nil {
-				stream.touch()
-			}
 			if err != nil {
 				if stream.onFinish != nil {
 					stream.onFinish(err)
@@ -1135,7 +1134,7 @@ func (t *Transport) RoundTrip(request *http.Request) (_ *http.Response, err erro
 		}
 
 		if prepared.client != nil {
-			selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client)
+			selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, requestHasBody(request))
 			var resp *http.Response
 			resp, err = t.doRldpHttp(selected, host, request)
 			if flight != nil {
@@ -1415,17 +1414,33 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 
 	req := buildRLDPRequest(qid, host, request)
 
-	if requestHasBody(request) {
-		body := request.Body
-		if flight, ok := client.(*quicRequest); ok {
-			flight.retain()
-			body = &quicResponseBody{ReadCloser: body, flight: flight}
-		}
-		payload := newRequestPayload(body)
+	var wireRequest tl.Serializable = req
+	queryCtx := request.Context()
+	var uploadDone <-chan error
+	if flight, ok := client.(*quicRequest); ok && requestHasBody(request) {
+		wireRequest = PushRequest{Request: req}
+		ctx, cancel := context.WithCancel(queryCtx)
+		queryCtx = ctx
+		closeBody := sync.OnceFunc(func() { _ = request.Body.Close() })
+		defer func() {
+			cancel()
+			closeBody()
+		}()
+		done := make(chan error, 1)
+		uploadDone = done
+		flight.retain()
+		go func() {
+			defer flight.release()
+			defer closeBody()
+			err := flight.pushUpload(ctx, qid, request.Body, true)
+			done <- err
+			if err != nil {
+				cancel()
+			}
+		}()
+	} else if requestHasBody(request) {
+		payload := newRequestPayload(request.Body)
 		stream := &payloadStream{Data: payload.stream, ValidTill: time.Now().Add(15 * time.Second)}
-		if q, ok := client.(*quicRequest); ok {
-			stream.touch = q.touch
-		}
 		requestID := hex.EncodeToString(qid)
 		t.mx.Lock()
 		t.activeRequests[requestID] = stream
@@ -1441,9 +1456,16 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	}
 
 	var res Response
-	err = client.DoQuery(request.Context(), _RLDPMaxAnswerSize, req, &res)
+	err = client.DoQuery(queryCtx, _RLDPMaxAnswerSize, wireRequest, &res)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query http over rldp: %w", err)
+		select {
+		case uploadErr := <-uploadDone:
+			if uploadErr != nil {
+				return nil, fmt.Errorf("failed to push HTTP upload: %w", uploadErr)
+			}
+		default:
+		}
+		return nil, fmt.Errorf("failed to query HTTP peer: %w", err)
 	}
 
 	httpResp := &http.Response{

@@ -45,7 +45,7 @@ func TestQUICDisconnectDuringOwnerAttachmentKeepsRLDP(t *testing.T) {
 			}
 			fallback := &lifecycleTestRLDP{}
 			site := &siteInfo{}
-			selected, flight := transport.selectHTTPClient(site, &rldpInfo{quicClient: client}, fallback)
+			selected, flight := transport.selectHTTPClient(site, &rldpInfo{quicClient: client}, fallback, false)
 			if selected != fallback || flight != nil || client.inFlight.Load() != 0 || atomic.LoadInt64(&site.quicInFlight) != 0 {
 				t.Fatal("closed QUIC client displaced the RLDP fallback")
 			}
@@ -270,7 +270,7 @@ func TestQUICWorkerEndpointUpdateRace(t *testing.T) {
 		info.capabilities = CapabilityRLDP2 | CapabilityQUIC
 		info.retryQUICAt = time.Time{}
 		info.mx.Unlock()
-		f.transport.selectHTTPClient(site, info, info.ActiveClient)
+		f.transport.selectHTTPClient(site, info, info.ActiveClient, false)
 		runtime.Gosched()
 	}
 }

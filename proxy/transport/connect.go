@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl/rldp"
+	"github.com/xssnick/tonutils-go/tl"
 )
 
 type tunnelQuery struct {
@@ -169,7 +170,7 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		cancel()
 		return nil, fmt.Errorf("CONNECT requires an ADNL site")
 	}
-	selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client)
+	selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, true)
 	prepared.client = selected
 	id := make([]byte, 32)
 	if _, err = rand.Read(id); err != nil {
@@ -208,45 +209,45 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		}
 	})
 	tunnel.close = closeTunnel
-	t.mx.Lock()
-	t.activeRequests[key] = &payloadStream{Data: tunnelReader{uploadReader}, Tunnel: true, onFinish: func(err error) {
-		if err != nil {
-			queries.close(err)
-		}
-		tunnel.finishUpload(err)
-	}, queries: queries}
-	t.mx.Unlock()
-	context.AfterFunc(ctx, closeTunnel)
-	// An upload read must not block the RLDP receive loop handling downloads.
+	requestMessage := Request{ID: id, Method: http.MethodConnect, URL: authority, Version: "HTTP/1.1", Headers: []Header{{Name: "Host", Value: authority}}}
+	var wireRequest tl.Serializable = requestMessage
 	if flight != nil {
-		flight.retain()
-	}
-	go func() {
-		if flight != nil {
-			defer flight.release()
-		}
-		defer func() { queries.close(ctx.Err()) }()
-		handle := t.getRLDPQueryHandler(prepared.client)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case pending := <-queries.ready:
-				if err := ctx.Err(); err != nil {
+		wireRequest = PushRequest{Request: requestMessage}
+	} else {
+		t.mx.Lock()
+		t.activeRequests[key] = &payloadStream{Data: tunnelReader{uploadReader}, Tunnel: true, onFinish: func(err error) {
+			if err != nil {
+				queries.close(err)
+			}
+			tunnel.finishUpload(err)
+		}, queries: queries}
+		t.mx.Unlock()
+		// An upload read must not block the RLDP receive loop handling downloads.
+		go func() {
+			defer func() { queries.close(ctx.Err()) }()
+			handle := t.getRLDPQueryHandler(prepared.client)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case pending := <-queries.ready:
+					if err := ctx.Err(); err != nil {
+						queries.complete(pending, err)
+						return
+					}
+					err := handle(pending.transferID, &pending.query)
 					queries.complete(pending, err)
-					return
-				}
-				err := handle(pending.transferID, &pending.query)
-				queries.complete(pending, err)
-				if err != nil {
-					tunnel.finishUpload(err)
-					return
+					if err != nil {
+						tunnel.finishUpload(err)
+						return
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
+	context.AfterFunc(ctx, closeTunnel)
 	var response Response
-	err = prepared.client.DoQuery(ctx, _RLDPMaxAnswerSize, Request{ID: id, Method: http.MethodConnect, URL: authority, Version: "HTTP/1.1", Headers: []Header{{Name: "Host", Value: authority}}}, &response)
+	err = prepared.client.DoQuery(ctx, _RLDPMaxAnswerSize, wireRequest, &response)
 	if err != nil {
 		closeTunnel()
 		return nil, err
@@ -256,6 +257,15 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		return nil, fmt.Errorf("CONNECT rejected: %d %s", response.StatusCode, response.Reason)
 	}
 	if flight != nil {
+		flight.retain()
+		go func() {
+			defer flight.release()
+			err := flight.pushUpload(ctx, id, uploadReader, false)
+			if err != nil {
+				_ = download.CloseWithError(err)
+			}
+			tunnel.finishUpload(err)
+		}()
 		flight.retain()
 	}
 	go func() {

@@ -7,7 +7,6 @@ import (
 )
 
 type payloadStream struct {
-	touch      func()
 	nextOffset int
 	nextSeqno  int32
 	Tunnel     bool

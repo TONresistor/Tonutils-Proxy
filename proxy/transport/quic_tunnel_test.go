@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"github.com/xssnick/tonutils-proxy/internal/quicwire"
+	"io"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/quic"
-	"github.com/xssnick/tonutils-go/adnl/rldp"
+	"github.com/xssnick/tonutils-go/tl"
 )
 
 type quicPaddingPacketConn struct {
@@ -117,22 +120,48 @@ func testQUICHTTPBidirectional(t *testing.T, tunneled, serverTunneled bool) {
 		if peer.RemoteAddr() != source.String() {
 			t.Errorf("QUIC source %s, want %s", peer.RemoteAddr(), source)
 		}
-		c := newQUICClient(peer, 30*time.Second)
-		c.SetOnQuery(func(_ []byte, q *rldp.Query) error {
-			go func() {
-				var part PayloadPart
-				if err := c.DoQuery(ctx, uint64(len(body)+1024), GetNextPayloadPart{ID: make([]byte, 32), MaxChunkSize: int32(len(body))}, &part); err != nil {
-					t.Error(err)
-					return
+		chunks := make(chan PushPayloadPart)
+		var ready atomic.Bool
+		peer.SetQueryHandler(func(ctx context.Context, data []byte) ([]byte, error) {
+			var query any
+			if err := parseQUICAnswer(data, &query); err != nil {
+				return nil, err
+			}
+			switch req := query.(type) {
+			case PushRequest:
+				ready.Store(true)
+				var received []byte
+				for {
+					select {
+					case part := <-chunks:
+						received = append(received, part.Data...)
+						if part.Last {
+							if !bytes.Equal(received, body) {
+								return nil, fmt.Errorf("upload mismatch, got %d bytes", len(received))
+							}
+							return tl.Serialize(Response{StatusCode: 200}, true)
+						}
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
-				if !bytes.Equal(part.Data, body) {
-					t.Error("upload payload mismatch")
+			case PushPayloadPart:
+				if req.Seqno != uploadReadySequence && ready.Load() {
+					req.Data = bytes.Clone(req.Data)
+					select {
+					case chunks <- req:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
-				if err := c.SendAnswer(ctx, q.MaxAnswerSize, q.Timeout, q.ID, nil, PayloadPart{Data: part.Data, IsLast: true}); err != nil {
-					t.Error(err)
-				}
-			}()
-			return nil
+				return tl.Serialize(UploadAck{Ready: ready.Load()}, true)
+			case GetNextPayloadPart:
+				offset := int(req.Seqno) * int(req.MaxChunkSize)
+				end := min(len(body), offset+int(req.MaxChunkSize))
+				return tl.Serialize(PayloadPart{Data: body[offset:end], IsLast: end == len(body)}, true)
+			default:
+				return nil, fmt.Errorf("unexpected HTTP query %T", query)
+			}
 		})
 		return nil
 	})
@@ -165,13 +194,12 @@ func testQUICHTTPBidirectional(t *testing.T, tunneled, serverTunneled bool) {
 	if err := server.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var c *quicClient
 	info, err := tr.getOrConnectHTTP(serverKey.Public().(ed25519.PublicKey), adnlAddr, serverAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	site := &siteInfo{Actor: info}
-	tr.selectHTTPClient(site, info, info.ActiveClient)
+	site := &siteInfo{Actor: info, LastSuccess: time.Now().Unix()}
+	tr.selectHTTPClient(site, info, info.ActiveClient, false)
 	waitForQUIC(t, func() bool {
 		info.mx.Lock()
 		defer info.mx.Unlock()
@@ -181,19 +209,24 @@ func testQUICHTTPBidirectional(t *testing.T, tunneled, serverTunneled bool) {
 		if info.quicClient.owner.framed != (tunneled || serverTunneled) {
 			t.Fatal("incorrect negotiated QUIC mode")
 		}
-		c = info.quicClient.quicClient
 		return true
 	})
 
-	c.SetOnQuery(func(_ []byte, q *rldp.Query) error {
-		return c.SendAnswer(ctx, q.MaxAnswerSize, q.Timeout, q.ID, nil, PayloadPart{Data: body, IsLast: true})
-	})
-	var part PayloadPart
-	if err := c.DoQuery(ctx, uint64(len(body)+1024), Request{ID: make([]byte, 32), Method: "POST", URL: "/", Version: "HTTP/1.1"}, &part); err != nil {
+	tr.mx.Lock()
+	tr.activeSites["fixture.ton"] = site
+	tr.mx.Unlock()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://fixture.ton/", bytes.NewReader(body))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !part.IsLast || !bytes.Equal(part.Data, body) {
-		t.Fatal("download payload mismatch")
+	response, err := tr.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	received, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != 200 || !bytes.Equal(received, body) {
+		t.Fatalf("POST status=%d length=%d err=%v", response.StatusCode, len(received), err)
 	}
 	if tunneled {
 		a, err := tr.gate.RegisterClient(probeAddr, probeKey.Public().(ed25519.PublicKey))
@@ -231,7 +264,7 @@ func testADNLResponder(t *testing.T, ctx context.Context, key ed25519.PrivateKey
 			} else if !tunnel {
 				caps |= CapabilityQUIC
 			}
-			return peer.Answer(ctx, q.ID, Capabilities{Value: caps})
+			return peer.Answer(ctx, q.ID, Capabilities{Value: caps | offer&CapabilityPushUpload})
 		})
 		return nil
 	})

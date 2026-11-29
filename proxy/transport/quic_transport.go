@@ -144,10 +144,10 @@ func parseQUICAnswer(data []byte, result tl.Serializable) (err error) {
 func (t *Transport) offeredCapabilities() int64 {
 	caps := CapabilityRLDP2
 	if t.quicGate != nil {
-		caps |= CapabilityQUIC | CapabilityBodyResume
+		caps |= CapabilityQUIC | CapabilityBodyResume | CapabilityPushUpload
 	}
 	if t.envelopeGate != nil {
-		caps |= CapabilityQUICEnvelope | CapabilityBodyResume
+		caps |= CapabilityQUICEnvelope | CapabilityBodyResume | CapabilityPushUpload
 	}
 	return caps
 }
@@ -337,9 +337,9 @@ type quicOwner struct {
 type quicReference struct{ client *quicConnection }
 
 func (t *Transport) initQUICPeer(peer *quic.Peer, framed bool) error {
-	key := string(peer.PeerKey())
+	key := peer.PeerKey()
 	t.quicMx.Lock()
-	owner := t.quicPeers[key]
+	owner := t.quicPeers[string(key)]
 	if owner == nil || owner.framed != framed || owner.busy == nil || owner.client != nil {
 		t.quicMx.Unlock()
 		return fmt.Errorf("unexpected QUIC peer")
@@ -352,7 +352,7 @@ func (t *Transport) initQUICPeer(peer *quic.Peer, framed bool) error {
 	adapter.setOnQueryContext(t.dispatchQUICQuery(adapter))
 	client := t.newQUICConnection(adapter, owner)
 	t.quicMx.Lock()
-	if t.quicPeers[key] != owner || owner.busy == nil || owner.client != nil {
+	if t.quicPeers[string(key)] != owner || owner.busy == nil || owner.client != nil {
 		t.quicMx.Unlock()
 		adapter.Close()
 		return fmt.Errorf("QUIC peer owner changed during initialization")
@@ -472,12 +472,13 @@ func (t *Transport) closeUnusedQUIC(client *quicConnection) {
 func (c *quicClient) GetADNL() rldp.ADNL { return nil }
 
 // Selection never waits for capability negotiation or a QUIC handshake.
-func (t *Transport) selectHTTPClient(site *siteInfo, info *rldpInfo, fallback RLDP) (RLDP, *quicRequest) {
+func (t *Transport) selectHTTPClient(site *siteInfo, info *rldpInfo, fallback RLDP, upload bool) (RLDP, *quicRequest) {
 	info.mx.Lock()
 	defer info.mx.Unlock()
 	var flight *quicRequest
 	var client RLDP = fallback
-	if !t.quicDisabled.Load() && info.quicClient != nil && !info.quicClient.failed.Load() {
+	if !t.quicDisabled.Load() && info.quicClient != nil && !info.quicClient.failed.Load() &&
+		(!upload || info.capabilities&CapabilityPushUpload != 0) {
 		flight = info.quicClient.beginRequest(site)
 		if info.capabilities&CapabilityBodyResume != 0 {
 			flight.resumePeer = info
@@ -572,5 +573,52 @@ func (r *quicRequest) readResponsePart(ctx context.Context, req GetNextPayloadPa
 		return v.part, v.peer, nil
 	case <-ctx.Done():
 		return PayloadPart{}, r, ctx.Err()
+	}
+}
+
+func (r *quicRequest) pushUpload(ctx context.Context, id []byte, body io.Reader, waitReady bool) error {
+	if waitReady {
+		for {
+			var ack UploadAck
+			if err := r.DoQuery(ctx, 1024, PushPayloadPart{ID: id, Seqno: uploadReadySequence}, &ack); err != nil {
+				return err
+			}
+			if ack.Ready {
+				break
+			}
+			if !waitQUIC(ctx, nil, 10*time.Millisecond) {
+				return ctx.Err()
+			}
+		}
+	}
+
+	buf := make([]byte, _ChunkSize)
+	for seq := int32(0); ; {
+		n, err := body.Read(buf)
+		last := errors.Is(err, io.EOF)
+		if err != nil && !last {
+			return err
+		}
+		if n == 0 && !last {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
+		var ack UploadAck
+		if err := r.DoQuery(ctx, 1024, PushPayloadPart{ID: id, Seqno: seq, Data: buf[:n], Last: last}, &ack); err != nil {
+			return err
+		}
+		if !ack.Ready {
+			if waitReady {
+				// The reverse may have already sent a final HTTP response.
+				return nil
+			}
+			return io.ErrClosedPipe
+		}
+		if last {
+			return nil
+		}
+		seq++
 	}
 }
