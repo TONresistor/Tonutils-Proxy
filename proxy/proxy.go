@@ -22,6 +22,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-proxy/internal/quicwire"
 	"github.com/xssnick/tonutils-proxy/proxy/transport"
 	"github.com/xssnick/tonutils-proxy/resolver"
 	"github.com/xssnick/tonutils-storage/config"
@@ -80,7 +81,6 @@ func delHopHeaders(header http.Header) {
 	}
 }
 
-
 type proxy struct {
 	version       string
 	blockHttp     bool
@@ -96,8 +96,7 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 	}
 
 	if req.Method == "CONNECT" {
-		log.Debug().Str("host", req.Host).Msg("CONNECT not supported")
-		http.Error(wr, "CONNECT not supported", http.StatusMethodNotAllowed)
+		p.serveConnect(wr, req)
 		return
 	}
 
@@ -143,9 +142,10 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 
 	var c = http.DefaultClient
 	urlHost := req.URL.Host
-	if strings.HasSuffix(req.Host, ".ton") || strings.HasSuffix(req.Host, ".adnl") ||
+	tonSite := strings.HasSuffix(req.Host, ".ton") || strings.HasSuffix(req.Host, ".adnl") ||
 		strings.HasSuffix(req.Host, ".t.me") || strings.HasSuffix(req.Host, ".bag") ||
-		strings.HasSuffix(urlHost, ".adnl") || strings.HasSuffix(urlHost, ".bag") {
+		strings.HasSuffix(urlHost, ".adnl") || strings.HasSuffix(urlHost, ".bag")
+	if tonSite {
 		log.Debug().Str("method", req.Method).Str("url", req.URL.String()).Msg("over rldp")
 		// proxy requests to ton using special client
 		c = client
@@ -179,6 +179,9 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 	wr.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(wr, io.LimitReader(resp.Body, 100<<20)); err != nil {
 		log.Debug().Err(err).Str("url", req.URL.String()).Msg("response copy interrupted")
+		if tonSite {
+			panic(http.ErrAbortHandler) // Headers are already committed.
+		}
 	}
 }
 
@@ -287,6 +290,7 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 
 	var gate *adnl.Gateway
 	var netMgr adnl.NetManager
+	var quicConn net.PacketConn
 	if tunCfg != nil && tunCfg.TunnelSectionsNum >= 2 {
 		report(State{
 			Type:  "loading",
@@ -386,7 +390,10 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 					atm.SwitchTo(e.Tunnel)
 					if !inited {
 						inited = true
-						netMgr = adnl.NewMultiNetReader(atm)
+						ad, framed := quicwire.Split(atm)
+						manager := adnl.NewMultiNetReader(ad)
+						quicConn = framed
+						netMgr = manager
 						gate = adnl.NewGatewayWithNetManager(adnlKey, netMgr)
 
 						select {
@@ -438,6 +445,9 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	}
 	defer gate.Close()
 	defer netMgr.Close()
+	if quicConn != nil {
+		defer quicConn.Close()
+	}
 
 	listenThreads := runtime.NumCPU()
 	if listenThreads > 32 {
@@ -509,6 +519,14 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	})
 
 	t := transport.NewTransport(gateProxy, dhtClient, dnsClient, connPool, conn, store)
+	if quicConn != nil {
+		err = t.EnableQUICTunnel(proxyAdnlKey, quicConn)
+	} else {
+		err = t.EnableQUIC(proxyAdnlKey)
+	}
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to init QUIC gateway, continuing with RLDP2")
+	}
 	client = &http.Client{
 		Transport: t,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

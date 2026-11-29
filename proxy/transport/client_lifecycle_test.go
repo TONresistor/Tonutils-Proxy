@@ -8,8 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,93 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-storage/storage"
 )
+
+func TestStorageByteRanges(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rangeHdr string
+		size     uint64
+		partial  bool
+		from, to uint64
+		wantErr  bool
+	}{
+		{name: "full file", size: 3640, to: 3639},
+		{name: "prefix", rangeHdr: "bytes=0-99", size: 3640, partial: true, to: 99},
+		{name: "oversized prefix", rangeHdr: "bytes=0-65535", size: 3640, partial: true, to: 3639},
+		{name: "exact end", rangeHdr: "bytes=0-3639", size: 3640, partial: true, to: 3639},
+		{name: "open end", rangeHdr: "bytes=100-", size: 3640, partial: true, from: 100, to: 3639},
+		{name: "suffix", rangeHdr: "bytes=-100", size: 3640, partial: true, from: 3540, to: 3639},
+		{name: "oversized suffix", rangeHdr: "bytes=-65535", size: 3640, partial: true, to: 3639},
+		{name: "maximum suffix integer", rangeHdr: "bytes=-18446744073709551615", size: 3640, partial: true, to: 3639},
+		{name: "maximum end integer", rangeHdr: "bytes=0-18446744073709551615", size: 3640, partial: true, to: 3639},
+		{name: "one byte", rangeHdr: "bytes=0-65535", size: 1, partial: true},
+		{name: "empty file", size: 0},
+		{name: "empty file with range", rangeHdr: "bytes=0-65535", size: 0},
+		{name: "start at EOF", rangeHdr: "bytes=3640-65535", size: 3640, wantErr: true},
+		{name: "reversed", rangeHdr: "bytes=100-99", size: 3640, wantErr: true},
+		{name: "zero suffix", rangeHdr: "bytes=-0", size: 3640, wantErr: true},
+		{name: "missing suffix", rangeHdr: "bytes=-", size: 3640, wantErr: true},
+		{name: "malformed", rangeHdr: "bytes=x-100", size: 3640, wantErr: true},
+		{name: "overflowing end", rangeHdr: "bytes=0-18446744073709551616", size: 3640, wantErr: true},
+		{name: "overflowing suffix", rangeHdr: "bytes=-18446744073709551616", size: 3640, wantErr: true},
+		{name: "multiple ranges", rangeHdr: "bytes=0-1,3-4", size: 3640, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://site.bag/", nil)
+			req.Header.Set("Range", tc.rangeHdr)
+			partial, from, to, err := (&Transport{}).parseRange(req, tc.size)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error=%v, want error=%v", err, tc.wantErr)
+			}
+			if !tc.wantErr && (partial != tc.partial || from != tc.from || to != tc.to) {
+				t.Fatalf("got partial=%v range=%d-%d, want partial=%v range=%d-%d", partial, from, to, tc.partial, tc.from, tc.to)
+			}
+		})
+	}
+}
+
+func TestStorageEmptyAndUnsatisfiableResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, rangeHdr string
+		size           uint64
+		status         int
+		contentRange   string
+	}{
+		{name: "empty file", status: http.StatusOK},
+		{name: "empty file with range", rangeHdr: "bytes=0-65535", status: http.StatusOK},
+		{name: "empty file with suffix", rangeHdr: "bytes=-100", status: http.StatusOK},
+		{name: "unsatisfiable", rangeHdr: "bytes=16-65535", size: 16, status: http.StatusRequestedRangeNotSatisfiable, contentRange: "bytes */16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "index.html"
+			torrent := storage.NewTorrent("", NewVirtualStorage(), nil)
+			torrent.Info = &storage.TorrentInfo{PieceSize: 1024, FileSize: tc.size}
+			torrent.Header = &storage.TorrentHeader{
+				FilesCount: 1, TotalNameSize: uint64(len(name)),
+				NameIndex: []uint64{uint64(len(name))}, DataIndex: []uint64{tc.size}, Names: []byte(name),
+			}
+			if _, err := torrent.GetFileOffsets(name); err != nil {
+				t.Fatalf("invalid test metadata: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://site.bag/", nil)
+			req.Header.Set("Range", tc.rangeHdr)
+			resp, err := (&Transport{}).doTorrent(&bagInfo{torrent: torrent}, req, &siteInfo{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.status || resp.ContentLength != 0 || resp.Header.Get("Content-Range") != tc.contentRange {
+				t.Fatalf("status=%d length=%d Content-Range=%q", resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Range"))
+			}
+			if tc.status == http.StatusOK {
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || len(body) != 0 || resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) {
+					t.Fatalf("empty response: body=%q error=%v", body, err)
+				}
+				resp.Body.Close()
+			}
+		})
+	}
+}
 
 type continuationTestRLDP struct {
 	nextAllowed time.Time
@@ -461,7 +550,7 @@ func TestSharedRLDPClientIsReusedByServerKey(t *testing.T) {
 
 	transport := &Transport{
 		rldpClients: map[string]*rldpInfo{},
-		connectRLDPFn: func(ed25519.PublicKey, string) (RLDP, error) {
+		connectRLDPFn: func(ed25519.PublicKey, string, RLDP) (RLDP, error) {
 			dials.Add(1)
 			return client, nil
 		},

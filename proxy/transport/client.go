@@ -10,14 +10,18 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/adnl/quic"
 	"github.com/xssnick/tonutils-go/adnl/rldp"
 	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-proxy/internal/quicwire"
 	"github.com/xssnick/tonutils-storage/storage"
 	"io"
+	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -165,21 +169,34 @@ var newRLDP = func(a ADNL) RLDP {
 type siteInfo struct {
 	Actor any
 
-	LastUsed    int64
-	LastSuccess int64
-	inFlight    int64
-	mx          sync.RWMutex
+	LastUsed     int64
+	LastSuccess  int64
+	inFlight     int64
+	QUICLastUsed int64
+	quicInFlight int64
+	mx           sync.RWMutex
 }
 
 type rldpInfo struct {
 	mx sync.Mutex
 
-	ActiveClient RLDP
-	LastUsed     int64
-	references   int64
+	refreshAddress atomic.Bool
+	ActiveClient   RLDP
+	LastUsed       int64
+	references     int64
 
-	ID   ed25519.PublicKey
-	Addr string
+	ID                   ed25519.PublicKey
+	Addr                 string
+	quicAddr             string
+	quicClient           *quicConnection
+	quicUse              *quicReference
+	capabilities         int64
+	capabilitiesReceived bool
+	retryQUICAt          time.Time
+	inProgress           bool
+	quicCancel           context.CancelFunc
+	quicGeneration       uint64
+	quicWake             chan struct{}
 }
 
 type Transport struct {
@@ -189,10 +206,17 @@ type Transport struct {
 	storageConnector storage.NetConnector
 	store            *VirtualStorage
 	gate             *adnl.Gateway
+	quicGate         *quic.Gateway
+	envelopeGate     *quic.Gateway
+	quicDisabled     atomic.Bool
+	quicMx           sync.Mutex
+	quicPeers        map[string]*quicOwner
+	quicIdleTimeout  time.Duration
+	dialQUIC         func(context.Context, ed25519.PublicKey, string) (*quic.Peer, error)
 
 	activeSites   map[string]*siteInfo
 	rldpClients   map[string]*rldpInfo
-	connectRLDPFn func(key ed25519.PublicKey, addr string) (RLDP, error)
+	connectRLDPFn func(key ed25519.PublicKey, addr string, active RLDP) (RLDP, error)
 	storageBags   map[string]*bagInfo
 	storageLoads  map[string]*bagLoad
 	createBagFn   func(ctx context.Context, id []byte, host string) (*bagInfo, error)
@@ -214,6 +238,8 @@ func NewTransport(gate *adnl.Gateway, dht DHT, resolver Resolver, pool *liteclie
 		activeRequests:   map[string]*payloadStream{},
 		activeSites:      map[string]*siteInfo{},
 		rldpClients:      map[string]*rldpInfo{},
+		quicPeers:        make(map[string]*quicOwner),
+		quicIdleTimeout:  _QUICIdleTimeout,
 		storageBags:      map[string]*bagInfo{},
 		storageLoads:     map[string]*bagLoad{},
 	}
@@ -224,6 +250,12 @@ func NewTransport(gate *adnl.Gateway, dht DHT, resolver Resolver, pool *liteclie
 
 func (t *Transport) Stop() {
 	t.stop()
+	if t.quicGate != nil {
+		_ = t.quicGate.Close()
+	}
+	if t.envelopeGate != nil {
+		_ = t.envelopeGate.Close()
+	}
 }
 
 func (t *Transport) acquireSite(host string) *siteInfo {
@@ -360,6 +392,7 @@ func (t *Transport) cleaner() {
 		}
 
 		now := time.Now().Unix()
+		t.cleanIdleQUIC(time.Now())
 		t.cleanIdleSites(now)
 		t.cleanIdleStorageBags(now)
 		t.cleanIdleRLDPClients(now)
@@ -368,7 +401,7 @@ func (t *Transport) cleaner() {
 
 func (t *Transport) cleanIdleSites(now int64) {
 	for host, site := range t.snapshotActiveSites() {
-		if atomic.LoadInt64(&site.inFlight) != 0 || atomic.LoadInt64(&site.LastUsed)+300 >= now {
+		if atomic.LoadInt64(&site.inFlight) != 0 || atomic.LoadInt64(&site.quicInFlight) != 0 || atomic.LoadInt64(&site.LastUsed)+300 >= now {
 			continue
 		}
 
@@ -376,7 +409,7 @@ func (t *Transport) cleanIdleSites(now int64) {
 			continue
 		}
 		t.mx.Lock()
-		remove := t.activeSites[host] == site && atomic.LoadInt64(&site.inFlight) == 0 && atomic.LoadInt64(&site.LastUsed)+300 < now
+		remove := t.activeSites[host] == site && atomic.LoadInt64(&site.inFlight) == 0 && atomic.LoadInt64(&site.quicInFlight) == 0 && atomic.LoadInt64(&site.LastUsed)+300 < now
 		if remove {
 			delete(t.activeSites, host)
 		}
@@ -441,24 +474,111 @@ func (t *Transport) cleanIdleRLDPClients(now int64) {
 
 		client := info.ActiveClient
 		info.ActiveClient = nil
+		info.stopQUICWorker()
+		retired := info.quicUse
+		info.quicUse = nil
+		info.quicClient = nil
 		info.mx.Unlock()
+		if retired != nil {
+			t.releaseQUIC(retired)
+		}
 		if client != nil {
 			client.Close()
 		}
 	}
 }
 
-func (t *Transport) connectRLDP(key ed25519.PublicKey, addr string) (RLDP, error) {
+// EnableQUIC must be called before the transport serves requests.
+func (t *Transport) EnableQUIC(key ed25519.PrivateKey) error {
+	conn, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		return err
+	}
+	return t.EnableQUICWithConn(key, conn)
+}
+
+// EnableQUICWithConn supports native and encapsulated peers on the supplied socket.
+func (t *Transport) EnableQUICWithConn(key ed25519.PrivateKey, conn net.PacketConn) error {
+	if conn == nil {
+		return fmt.Errorf("QUIC has no packet connection")
+	}
+	native, framed := quicwire.Split(conn)
+	gate, err := t.serveQUIC(key, native, false)
+	if err != nil {
+		_ = framed.Close()
+		return err
+	}
+	t.quicGate = gate
+	t.dialQUIC = gate.DialDefault
+	t.envelopeGate, err = t.serveQUIC(key, framed, true)
+	if err != nil {
+		_ = gate.Close()
+		t.quicDisabled.Store(true)
+	}
+	return err
+}
+
+// EnableQUICTunnel takes the encapsulated view returned by quicwire.Split.
+// Only this path may carry QUIC when an ADNL tunnel is configured.
+func (t *Transport) EnableQUICTunnel(key ed25519.PrivateKey, framed net.PacketConn) error {
+	if framed == nil {
+		return fmt.Errorf("QUIC tunnel has no packet connection")
+	}
+	gate, err := t.serveQUIC(key, framed, true)
+	if err != nil {
+		return err
+	}
+	t.envelopeGate = gate
+	return nil
+}
+
+func (t *Transport) serveQUIC(key ed25519.PrivateKey, conn net.PacketConn, framed bool) (*quic.Gateway, error) {
+	limits := quic.DefaultLimits()
+	limits.MaxIncomingStreams = -1
+	gate, err := quic.NewGatewayWithLimits(limits, key)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	gate.SetConnectionHandler(func(peer *quic.Peer) error { return t.initQUICPeer(peer, framed) })
+	go func() {
+		defer conn.Close()
+		if err := gate.Serve(conn); err != nil && t.globalCtx.Err() == nil {
+			t.quicDisabled.Store(true)
+			_ = gate.Close()
+			log.Warn().Err(err).Msg("QUIC stopped, continuing with RLDP2")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.globalCtx, 5*time.Second)
+	defer cancel()
+	if err := gate.WaitReady(ctx); err != nil {
+		_ = gate.Close()
+		_ = conn.Close()
+		return nil, fmt.Errorf("start QUIC transport: %w", err)
+	}
+	return gate, nil
+}
+
+func (t *Transport) connectRLDP(key ed25519.PublicKey, addr string, active RLDP) (RLDP, error) {
 	a, err := t.gate.RegisterClient(addr, key)
 	if err != nil {
 		return nil, fmt.Errorf("failed to register ADNL peer %s: %w", addr, err)
 	}
+	// RegisterClient updates the UDP destination of an existing peer in place.
+	// Keep its RLDP transfers and handlers when only the exit has changed.
+	if active != nil && active.GetADNL() == a {
+		return active, nil
+	}
 	r := newRLDP(a)
-	r.SetOnQuery(t.getRLDPQueryHandler(r))
+	r.SetOnQuery(t.dispatchRLDPQuery(r))
 	return r, nil
 }
 
 func (t *Transport) getOrConnectRLDP(key ed25519.PublicKey, addr string) (*rldpInfo, error) {
+	return t.getOrConnectHTTP(key, addr, "")
+}
+
+func (t *Transport) getOrConnectHTTP(key ed25519.PublicKey, addr, quicAddr string, advertised ...string) (*rldpInfo, error) {
 	id := hex.EncodeToString(key)
 	t.mx.Lock()
 	if t.rldpClients == nil {
@@ -473,22 +593,49 @@ func (t *Transport) getOrConnectRLDP(key ed25519.PublicKey, addr string) (*rldpI
 	t.mx.Unlock()
 
 	info.mx.Lock()
-	defer info.mx.Unlock()
-	if info.ActiveClient != nil {
-		return info, nil
+	var retired *quicReference
+	var replaced RLDP
+	defer func() {
+		info.mx.Unlock()
+		if retired != nil {
+			t.releaseQUIC(retired)
+		}
+		if replaced != nil {
+			replaced.Close()
+		}
+	}()
+	previousAddr := info.Addr
+	// A changed ordering is not a move if the active exit is still advertised.
+	moved := len(advertised) > 0 && !slices.Contains(advertised, previousAddr)
+	if info.ActiveClient == nil || moved {
+		dial := t.connectRLDPFn
+		if dial == nil {
+			dial = t.connectRLDP
+		}
+		client, err := dial(key, addr, info.ActiveClient)
+		if err != nil {
+			return nil, err
+		}
+		if client != info.ActiveClient {
+			client.SetOnDisconnect(t.removeRLDP(info, client))
+			replaced = info.ActiveClient
+			info.ActiveClient = client
+		}
+		info.Addr = addr
 	}
-
-	dial := t.connectRLDPFn
-	if dial == nil {
-		dial = t.connectRLDP
+	hasQUICEndpoint := quicAddr != "" || len(advertised) > 0
+	if (previousAddr != "" && previousAddr != info.Addr) || (hasQUICEndpoint && info.quicAddr != quicAddr) {
+		info.stopQUICWorker()
+		retired = info.quicUse
+		info.quicUse = nil
+		info.quicClient = nil
+		info.capabilitiesReceived = false
+		info.capabilities = 0
+		info.retryQUICAt = time.Time{}
 	}
-	client, err := dial(key, addr)
-	if err != nil {
-		return nil, err
+	if hasQUICEndpoint {
+		info.quicAddr = quicAddr
 	}
-	client.SetOnDisconnect(t.removeRLDP(info, client))
-	info.ActiveClient = client
-	info.Addr = addr
 	return info, nil
 }
 
@@ -552,9 +699,10 @@ func (t *Transport) removeRLDP(info *rldpInfo, rl RLDP) func() {
 	}
 }
 
-func (r *rldpInfo) destroyClient(rl RLDP) bool {
+func (r *rldpInfo) destroyClient(rl RLDP, addr string) bool {
 	r.mx.Lock()
-	if r.ActiveClient != rl {
+	// A failure from the previous exit must not close the retargeted peer.
+	if r.ActiveClient != rl || r.Addr != addr {
 		r.mx.Unlock()
 		return false
 	}
@@ -667,6 +815,52 @@ func (t *Transport) getOrCreateStorageBag(ctx context.Context, id []byte, host s
 	}
 }
 
+func (t *Transport) dispatchQUICQuery(r RLDP) func(context.Context, []byte, *rldp.Query) error {
+	handle := t.dispatchRLDPQuery(r)
+	return func(ctx context.Context, transferID []byte, query *rldp.Query) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if req, ok := query.Data.(GetNextPayloadPart); ok {
+			t.mx.RLock()
+			stream := t.activeRequests[hex.EncodeToString(req.ID)]
+			t.mx.RUnlock()
+			if stream != nil && !stream.Tunnel {
+				// A canceled body pull must release its stream slot even if the
+				// upload reader is waiting for more data. Only this upload ends.
+				stop := context.AfterFunc(ctx, func() { _ = stream.Data.Close() })
+				defer stop()
+			}
+		}
+		return handle(transferID, query)
+	}
+}
+
+func (t *Transport) dispatchRLDPQuery(r RLDP) func([]byte, *rldp.Query) error {
+	handle := t.getRLDPQueryHandler(r)
+	return func(transferID []byte, query *rldp.Query) error {
+		req, ok := query.Data.(GetNextPayloadPart)
+		if !ok {
+			return handle(transferID, query)
+		}
+		t.mx.RLock()
+		stream := t.activeRequests[hex.EncodeToString(req.ID)]
+		t.mx.RUnlock()
+		if stream == nil || stream.queries == nil {
+			return handle(transferID, query)
+		}
+		owned := *query
+		owned.ID = append([]byte(nil), query.ID...)
+		req.ID = append([]byte(nil), req.ID...)
+		owned.Data = req
+		pending := &tunnelQuery{transferID: append([]byte(nil), transferID...), query: owned}
+		if adapter, ok := r.(interface{ failQuery([]byte, error) }); ok {
+			pending.fail = func(err error) { adapter.failQuery(owned.ID, err) }
+		}
+		return stream.queries.enqueue(pending)
+	}
+}
+
 func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *rldp.Query) error {
 	return func(transferId []byte, query *rldp.Query) error {
 		switch req := query.Data.(type) {
@@ -683,6 +877,9 @@ func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *r
 
 			part, err := handleGetPart(req, stream)
 			if err != nil {
+				if stream.onFinish != nil {
+					stream.onFinish(err)
+				}
 				return fmt.Errorf("handle part err: %w", err)
 			}
 
@@ -690,6 +887,9 @@ func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *r
 			err = r.SendAnswer(ctx, query.MaxAnswerSize, query.Timeout, query.ID, transferId, part)
 			cancel()
 			if err != nil {
+				if stream.onFinish != nil {
+					stream.onFinish(err)
+				}
 				return fmt.Errorf("failed to send answer: %w", err)
 			}
 
@@ -698,6 +898,9 @@ func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *r
 				delete(t.activeRequests, reqID)
 				t.mx.Unlock()
 				_ = stream.Data.Close()
+				if stream.onFinish != nil {
+					stream.onFinish(nil)
+				}
 			}
 
 			return nil
@@ -706,18 +909,18 @@ func (t *Transport) getRLDPQueryHandler(r RLDP) func(transferId []byte, query *r
 	}
 }
 
-const _MaxAllowedChunkSize = 16 << 20 // 16MB hard cap for incoming RLDP requests
+const _MaxAllowedChunkSize = _ChunkSize * 100 // 16MB hard cap for incoming RLDP requests
 
 func handleGetPart(req GetNextPayloadPart, stream *payloadStream) (*PayloadPart, error) {
 	stream.mx.Lock()
 	defer stream.mx.Unlock()
 
-	if req.MaxChunkSize <= 0 || req.MaxChunkSize > _MaxAllowedChunkSize {
+	if req.Seqno < 0 || req.MaxChunkSize <= 0 || req.MaxChunkSize > _MaxAllowedChunkSize {
 		return nil, fmt.Errorf("invalid MaxChunkSize %d for stream %s", req.MaxChunkSize, hex.EncodeToString(req.ID))
 	}
 
 	offset := int64(req.Seqno) * int64(req.MaxChunkSize)
-	if offset != int64(stream.nextOffset) {
+	if (!stream.Tunnel && offset != int64(stream.nextOffset)) || (stream.Tunnel && req.Seqno != stream.nextSeqno) {
 		return nil, fmt.Errorf("failed to get part for stream %s, incorrect offset %d, should be %d", hex.EncodeToString(req.ID), offset, stream.nextOffset)
 	}
 
@@ -731,6 +934,7 @@ func handleGetPart(req GetNextPayloadPart, stream *payloadStream) (*PayloadPart,
 		last = true
 	}
 	stream.nextOffset += n
+	stream.nextSeqno++
 
 	return &PayloadPart{
 		Data:    data[:n],
@@ -740,6 +944,7 @@ func handleGetPart(req GetNextPayloadPart, stream *payloadStream) (*PayloadPart,
 }
 
 type preparedSite struct {
+	addr   string
 	rldp   *rldpInfo
 	client RLDP
 	bag    *bagInfo
@@ -794,20 +999,28 @@ func (t *Transport) prepareSite(site *siteInfo, request *http.Request) (prepared
 		shouldRefresh = shouldRefresh || bag.invalid
 		bag.mx.Unlock()
 	}
-	if site.Actor == nil || shouldRefresh {
+	// Losing a live route can mean that the exit moved. Recheck on demand
+	// without waiting for normal cache expiry or replaying the failed request.
+	info, _ := site.Actor.(*rldpInfo)
+	recheck := info != nil && info.refreshAddress.Swap(false)
+	if site.Actor == nil || shouldRefresh || recheck {
 		next, err := t.resolve(request.Context(), host)
 		if err != nil {
-			site.mx.Unlock()
-			return preparedSite{}, err
-		}
-		if bag, ok := next.(*bagInfo); ok {
-			retired = swapRetainedBagLocked(site, bag)
+			// A transient DHT failure need not displace a cached RLDP fallback.
+			if !recheck || shouldRefresh || request.Context().Err() != nil {
+				site.mx.Unlock()
+				return preparedSite{}, err
+			}
 		} else {
-			retired = swapActorLocked(site, next)
+			if bag, ok := next.(*bagInfo); ok {
+				retired = swapRetainedBagLocked(site, bag)
+			} else {
+				retired = swapActorLocked(site, next)
+			}
+			now := time.Now().Unix()
+			atomic.StoreInt64(&site.LastSuccess, now)
+			atomic.StoreInt64(&site.LastUsed, now)
 		}
-		now := time.Now().Unix()
-		atomic.StoreInt64(&site.LastSuccess, now)
-		atomic.StoreInt64(&site.LastUsed, now)
 	}
 
 	var prepared preparedSite
@@ -844,6 +1057,7 @@ func (t *Transport) prepareSite(site *siteInfo, request *http.Request) (prepared
 			}
 			actor.mx.Lock()
 			client = actor.ActiveClient
+			addr = actor.Addr
 			actor.mx.Unlock()
 		}
 
@@ -856,6 +1070,7 @@ func (t *Transport) prepareSite(site *siteInfo, request *http.Request) (prepared
 		now := time.Now().Unix()
 		atomic.StoreInt64(&site.LastUsed, now)
 		atomic.StoreInt64(&actor.LastUsed, now)
+		prepared.addr = addr
 		prepared.rldp = actor
 		prepared.client = client
 	default:
@@ -919,13 +1134,27 @@ func (t *Transport) RoundTrip(request *http.Request) (_ *http.Response, err erro
 		}
 
 		if prepared.client != nil {
+			selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, requestHasBody(request))
 			var resp *http.Response
-			resp, err = t.doRldpHttp(prepared.client, host, request)
+			resp, err = t.doRldpHttp(selected, host, request)
+			if flight != nil {
+				if err != nil {
+					flight.release()
+				} else {
+					resp.Body = &quicResponseBody{ReadCloser: resp.Body, flight: flight}
+				}
+			}
+			if err != nil && flight != nil {
+				return nil, err
+			}
 			if err != nil {
 				if requestErr := request.Context().Err(); requestErr != nil {
+					if requestErr == context.DeadlineExceeded {
+						prepared.rldp.refreshAddress.Store(true)
+					}
 					return nil, requestErr
 				}
-				if prepared.rldp.destroyClient(prepared.client) {
+				if prepared.rldp.destroyClient(prepared.client, prepared.addr) {
 					t.clearActor(site, prepared.rldp)
 				}
 				continue
@@ -986,8 +1215,6 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 		}, nil
 	}
 
-	pieces := make([]byte, bag.torrent.Info.PiecesNum())
-
 	var typ string
 	if strings.Contains(fileName, ".") {
 		ext := strings.Split(fileName, ".")
@@ -997,11 +1224,7 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 		typ = "application/octet-stream"
 	}
 
-	fileLastIndex := fileInfo.Size
-	if fileLastIndex > 0 {
-		fileLastIndex -= 1
-	}
-	hasRange, from, to, err := t.parseRange(request, fileLastIndex)
+	hasRange, from, to, err := t.parseRange(request, fileInfo.Size)
 	if err != nil {
 		log.Error().Err(err).Msg("invalid range")
 
@@ -1011,17 +1234,18 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 			Proto:         "HTTP/1.1",
 			ProtoMajor:    1,
 			ProtoMinor:    1,
-			Header:        map[string][]string{},
+			Header:        http.Header{"Content-Range": []string{fmt.Sprintf("bytes */%d", fileInfo.Size)}},
 			ContentLength: 0,
 			Trailer:       map[string][]string{},
 			Request:       request,
 		}, nil
 	}
 
+	pieces := make([]byte, bag.torrent.Info.PiecesNum())
 	piecesMap := make(map[uint32]bool, fileInfo.ToPiece-fileInfo.FromPiece+1)
 
 	var offFrom, offTo uint64 = 0, 0
-	for piece := fileInfo.FromPiece; piece <= fileInfo.ToPiece; piece++ {
+	for piece := fileInfo.FromPiece; fileInfo.Size > 0 && piece <= fileInfo.ToPiece; piece++ {
 		sz := bag.torrent.Info.PieceSize
 		if piece == fileInfo.ToPiece {
 			sz = fileInfo.ToPieceOffset
@@ -1045,7 +1269,8 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 		Header:        map[string][]string{},
-		ContentLength: int64((to + 1) - from),
+		ContentLength: int64(fileInfo.Size),
+		Body:          http.NoBody,
 		Trailer:       map[string][]string{},
 		Request:       request,
 	}
@@ -1053,6 +1278,7 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 	if hasRange {
 		httpResp.StatusCode = http.StatusPartialContent
 		httpResp.Status = http.StatusText(http.StatusPartialContent)
+		httpResp.ContentLength = int64((to + 1) - from)
 
 		httpResp.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, fileInfo.Size))
 		httpResp.Header.Set("Content-Length", fmt.Sprint((to+1)-from))
@@ -1062,7 +1288,7 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 	}
 	httpResp.Header.Set("Content-Type", typ)
 
-	if len(pieces) > 0 {
+	if len(piecesMap) > 0 {
 		fetch := storage.NewPreFetcher(request.Context(), bag.torrent, func(event storage.Event) {}, 64, pieces)
 		stream := newDataStreamer()
 		httpResp.Body = stream
@@ -1161,6 +1387,24 @@ func buildRLDPRequest(qid []byte, host string, request *http.Request) Request {
 	return req
 }
 
+type payloadResponseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *payloadResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.cancel()
+	}
+	return n, err
+}
+
+func (b *payloadResponseBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) (*http.Response, error) {
 	qid := make([]byte, 32)
 	_, err := rand.Read(qid)
@@ -1170,7 +1414,55 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 
 	req := buildRLDPRequest(qid, host, request)
 
-	if requestHasBody(request) {
+	var wireRequest tl.Serializable = req
+	queryCtx := request.Context()
+	var uploadDone <-chan error
+	var stopUpload context.CancelFunc
+	defer func() {
+		if stopUpload != nil {
+			stopUpload()
+		}
+	}()
+	if flight, ok := client.(*quicRequest); ok && requestHasBody(request) {
+		closeBody := sync.OnceFunc(func() { _ = request.Body.Close() })
+		select {
+		case flight.client.uploads <- struct{}{}:
+		case <-queryCtx.Done():
+			closeBody()
+			return nil, queryCtx.Err()
+		}
+		// Keep the permit until both the initial request and its upload finish.
+		var pending atomic.Int32
+		pending.Store(2)
+		releaseUpload := func() {
+			if pending.Add(-1) == 0 {
+				<-flight.client.uploads
+			}
+		}
+		defer releaseUpload()
+		wireRequest = PushRequest{Request: req}
+		ctx, cancel := context.WithCancel(queryCtx)
+		queryCtx = ctx
+		stopClose := context.AfterFunc(ctx, closeBody)
+		stopUpload = sync.OnceFunc(func() {
+			cancel()
+			stopClose()
+			closeBody()
+		})
+		done := make(chan error, 1)
+		uploadDone = done
+		flight.retain()
+		go func() {
+			defer releaseUpload()
+			defer flight.release()
+			defer closeBody()
+			err := flight.pushUpload(ctx, qid, request.Body, true)
+			done <- err
+			if err != nil {
+				cancel()
+			}
+		}()
+	} else if requestHasBody(request) {
 		payload := newRequestPayload(request.Body)
 		stream := &payloadStream{Data: payload.stream, ValidTill: time.Now().Add(15 * time.Second)}
 		requestID := hex.EncodeToString(qid)
@@ -1188,9 +1480,19 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	}
 
 	var res Response
-	err = client.DoQuery(request.Context(), _RLDPMaxAnswerSize, req, &res)
+	err = client.DoQuery(queryCtx, _RLDPMaxAnswerSize, wireRequest, &res)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query http over rldp: %w", err)
+		if requestErr := request.Context().Err(); requestErr != nil {
+			return nil, requestErr
+		}
+		select {
+		case uploadErr := <-uploadDone:
+			if uploadErr != nil {
+				return nil, fmt.Errorf("failed to push HTTP upload: %w", uploadErr)
+			}
+		default:
+		}
+		return nil, fmt.Errorf("failed to query HTTP peer: %w", err)
 	}
 
 	httpResp := &http.Response{
@@ -1225,12 +1527,23 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	httpResp.Body = dr
 
 	if withPayload {
+		ctx, cancel := context.WithCancel(request.Context())
+		httpResp.Body = &payloadResponseBody{ReadCloser: dr, cancel: cancel}
 		if httpResp.ContentLength > 0 && httpResp.ContentLength < (1<<22) {
 			dr.buf = make([]byte, 0, httpResp.ContentLength)
 		}
 
+		var flight *quicRequest
+		if q, ok := client.(*quicRequest); ok {
+			flight = q
+			flight.retain()
+		}
 		go func() {
-			if err := fetchRLDPPayload(request.Context(), client, qid, httpResp, dr, _RLDPContinuationDelay); err != nil {
+			defer cancel()
+			if flight != nil {
+				defer flight.release()
+			}
+			if err := fetchRLDPPayload(ctx, client, qid, httpResp, dr, _RLDPContinuationDelay); err != nil {
 				_ = dr.Close()
 				log.Warn().Err(err).Str("host", host).Msg("RLDP payload stream failed")
 			}
@@ -1239,10 +1552,22 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 		dr.Finish()
 	}
 
+	if stopUpload != nil {
+		// Returning response headers must leave the request body open.
+		httpResp.Body = &payloadResponseBody{ReadCloser: httpResp.Body, cancel: stopUpload}
+		stopUpload = nil
+	}
 	return httpResp, nil
 }
 
 func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
+	chunkSize := int32(_ChunkSize * 100)
+	maxAnswerSize := uint64(_RLDPMaxAnswerSize * 1000)
+	if _, ok := client.(*quicRequest); ok {
+		chunkSize = _ChunkSize
+		maxAnswerSize = _RLDPMaxAnswerSize
+		continuationDelay = 0
+	}
 	for seqno := int32(0); ; seqno++ {
 		if seqno > 0 && continuationDelay > 0 {
 			timer := time.NewTimer(continuationDelay)
@@ -1255,11 +1580,14 @@ func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *ht
 		}
 
 		var part PayloadPart
-		if err := client.DoQuery(ctx, _RLDPMaxAnswerSize*1000, GetNextPayloadPart{
-			ID:           qid,
-			Seqno:        seqno,
-			MaxChunkSize: _ChunkSize * 100,
-		}, &part); err != nil {
+		query := GetNextPayloadPart{ID: qid, Seqno: seqno, MaxChunkSize: chunkSize}
+		var err error
+		if flight, ok := client.(*quicRequest); ok && flight.resumePeer != nil && httpResp.Request.Method != http.MethodConnect {
+			part, client, err = flight.readResponsePart(ctx, query, maxAnswerSize)
+		} else {
+			err = client.DoQuery(ctx, maxAnswerSize, query, &part)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to fetch payload continuation %d: %w", seqno, err)
 		}
 
@@ -1369,12 +1697,37 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 		return nil, fmt.Errorf("failed to connect to host %s, DHT record has no valid addresses", host)
 	}
 
+	var quicAddr string
+	if t.quicGate != nil || t.envelopeGate != nil {
+		var endpoints []address.Address
+		for _, raw := range addresses.Addresses {
+			switch v := raw.(type) {
+			case *address.UDP:
+				if v != nil {
+					endpoints = append(endpoints, *v)
+				}
+			case *address.UDP6:
+				if v != nil {
+					endpoints = append(endpoints, *v)
+				}
+			case *address.QUIC:
+				if v != nil {
+					endpoints = append(endpoints, *v)
+				}
+			default:
+				endpoints = append(endpoints, raw)
+			}
+		}
+		if endpoint, err := quic.PeerEndpoint(endpoints); err == nil {
+			quicAddr = endpoint.String()
+		}
+	}
 	var info *rldpInfo
 	var addr string
 	var triedAddresses []string
 	for _, candidateAddr := range candidates {
 		log.Info().Str("host", host).Str("node", hex.EncodeToString(id)).Str("address", candidateAddr).Msg("registering TON site peer")
-		candidate, connectErr := t.getOrConnectRLDP(pubKey, candidateAddr)
+		candidate, connectErr := t.getOrConnectHTTP(pubKey, candidateAddr, quicAddr, candidates...)
 		if connectErr != nil {
 			log.Error().Err(connectErr).Msg("RLDP connection failed")
 			log.Debug().Str("host", host).Str("node", hex.EncodeToString(id)).Str("address", candidateAddr).Msg("RLDP connection failed details")
@@ -1471,7 +1824,12 @@ func (t *Transport) proxyOrdered(ctx context.Context, file *storage.FileInfo,
 	return nil
 }
 
-func (t *Transport) parseRange(request *http.Request, max uint64) (hasRange bool, from uint64, to uint64, err error) {
+func (t *Transport) parseRange(request *http.Request, size uint64) (hasRange bool, from uint64, to uint64, err error) {
+	// Ignore Range on empty files: there is no byte offset or stream to return.
+	if size == 0 {
+		return false, 0, 0, nil
+	}
+	max := size - 1
 	rng := request.Header.Get("Range")
 	if len(rng) > 6 && strings.HasPrefix(rng, "bytes=") {
 		ranges := strings.SplitN(rng[6:], ",", 2)
@@ -1482,6 +1840,17 @@ func (t *Transport) parseRange(request *http.Request, max uint64) (hasRange bool
 		rngArr := strings.SplitN(ranges[0], "-", 2)
 		if len(rngArr) != 2 {
 			return false, 0, 0, fmt.Errorf("invalid range format")
+		}
+
+		if rngArr[0] == "" {
+			length, parseErr := strconv.ParseUint(rngArr[1], 10, 64)
+			if parseErr != nil || length == 0 {
+				return false, 0, 0, fmt.Errorf("invalid suffix range")
+			}
+			if length > size {
+				length = size
+			}
+			return true, size - length, max, nil
 		}
 
 		if rngArr[0] != "" {
@@ -1501,7 +1870,7 @@ func (t *Transport) parseRange(request *http.Request, max uint64) (hasRange bool
 			}
 
 			if to > max {
-				return false, 0, 0, fmt.Errorf("invalid to range, over max")
+				to = max
 			}
 		} else {
 			to = max
