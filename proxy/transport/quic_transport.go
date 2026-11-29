@@ -20,6 +20,9 @@ const _QUICRetryDelay = 30 * time.Second
 const _TransportConnectTimeout = 3 * time.Second
 const _QUICIdleTimeout = 5 * time.Minute
 
+// Leave incoming stream slots at the reverse for upload parts and other queries.
+const _QUICUploadLimit = 32
+
 type quicConnection struct {
 	*quicClient
 	peer      *quic.Peer
@@ -28,10 +31,11 @@ type quicConnection struct {
 	owner     *quicOwner
 	inFlight  atomic.Int64
 	lastUsed  atomic.Int64
+	uploads   chan struct{}
 }
 
 func (t *Transport) newQUICConnection(adapter *quicClient, owner *quicOwner) *quicConnection {
-	client := &quicConnection{quicClient: adapter, peer: adapter.peer, transport: t, owner: owner}
+	client := &quicConnection{quicClient: adapter, peer: adapter.peer, transport: t, owner: owner, uploads: make(chan struct{}, _QUICUploadLimit)}
 	client.lastUsed.Store(time.Now().UnixNano())
 	// Keep the adapter's peer callback, including a disconnect already delivered.
 	adapter.SetOnDisconnect(client.markFailed)

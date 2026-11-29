@@ -1417,19 +1417,43 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	var wireRequest tl.Serializable = req
 	queryCtx := request.Context()
 	var uploadDone <-chan error
+	var stopUpload context.CancelFunc
+	defer func() {
+		if stopUpload != nil {
+			stopUpload()
+		}
+	}()
 	if flight, ok := client.(*quicRequest); ok && requestHasBody(request) {
+		closeBody := sync.OnceFunc(func() { _ = request.Body.Close() })
+		select {
+		case flight.client.uploads <- struct{}{}:
+		case <-queryCtx.Done():
+			closeBody()
+			return nil, queryCtx.Err()
+		}
+		// Keep the permit until both the initial request and its upload finish.
+		var pending atomic.Int32
+		pending.Store(2)
+		releaseUpload := func() {
+			if pending.Add(-1) == 0 {
+				<-flight.client.uploads
+			}
+		}
+		defer releaseUpload()
 		wireRequest = PushRequest{Request: req}
 		ctx, cancel := context.WithCancel(queryCtx)
 		queryCtx = ctx
-		closeBody := sync.OnceFunc(func() { _ = request.Body.Close() })
-		defer func() {
+		stopClose := context.AfterFunc(ctx, closeBody)
+		stopUpload = sync.OnceFunc(func() {
 			cancel()
+			stopClose()
 			closeBody()
-		}()
+		})
 		done := make(chan error, 1)
 		uploadDone = done
 		flight.retain()
 		go func() {
+			defer releaseUpload()
 			defer flight.release()
 			defer closeBody()
 			err := flight.pushUpload(ctx, qid, request.Body, true)
@@ -1458,6 +1482,9 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	var res Response
 	err = client.DoQuery(queryCtx, _RLDPMaxAnswerSize, wireRequest, &res)
 	if err != nil {
+		if requestErr := request.Context().Err(); requestErr != nil {
+			return nil, requestErr
+		}
 		select {
 		case uploadErr := <-uploadDone:
 			if uploadErr != nil {
@@ -1525,6 +1552,11 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 		dr.Finish()
 	}
 
+	if stopUpload != nil {
+		// Returning response headers must leave the request body open.
+		httpResp.Body = &payloadResponseBody{ReadCloser: httpResp.Body, cancel: stopUpload}
+		stopUpload = nil
+	}
 	return httpResp, nil
 }
 
