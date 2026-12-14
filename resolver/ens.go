@@ -1,24 +1,47 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	ens "github.com/wealdtech/go-ens/v3"
 )
 
+var ensUniversalResolver = common.HexToAddress("0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe")
+
+var errENSResolverNotFound = errors.New("ENS resolver not found")
+
+var ensResolutionABI abi.ABI
+
 func init() {
+	parsed, err := abi.JSON(strings.NewReader(`[
+		{"type":"function","name":"resolve","inputs":[{"type":"bytes"},{"type":"bytes"}],"outputs":[{"type":"bytes"},{"type":"address"}]},
+		{"type":"function","name":"contenthash","inputs":[{"type":"bytes32"}],"outputs":[{"type":"bytes"}]},
+		{"type":"error","name":"ResolverNotFound","inputs":[{"type":"bytes"}]}
+	]`))
+	if err != nil {
+		panic("failed to parse ENS resolution ABI: " + err.Error())
+	}
+	ensResolutionABI = parsed
+
 	RegisterChain(ChainConfig{
 		TLD:       ".eth",
 		Name:      "Ethereum ENS",
-		RecordKey: ADNLRecordKey,
+		RecordKey: "contenthash",
 		DefaultRPCs: []string{
 			"https://ethereum-rpc.publicnode.com",
-			"https://cloudflare-eth.com",
-			"https://1rpc.io/eth",
 			"https://eth.drpc.org",
+			"https://1rpc.io/eth",
 		},
 		NewResolver: func(rpcURL string) (Resolver, error) {
 			return newENSResolver(rpcURL)
@@ -53,56 +76,61 @@ func (r *ENSResolver) ResolveSite(domain string) (SiteTarget, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	type result struct {
-		target SiteTarget
-		err    error
+	name, err := ens.Normalize(domain)
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("normalize %q: %w", domain, err)
 	}
-	ch := make(chan result, 1)
-
-	go func() {
-		normalized, err := ens.Normalize(domain)
-		if err != nil {
-			ch <- result{SiteTarget{}, fmt.Errorf("normalize %q: %w", domain, err)}
-			return
-		}
-
-		resolver, err := ens.NewResolver(r.client, normalized)
-		if err != nil {
-			ch <- result{SiteTarget{}, fmt.Errorf("ENS resolver for %q: %w", domain, err)}
-			return
-		}
-
-		target, err := resolveENSRecords(resolver, domain)
-		ch <- result{target, err}
-	}()
-
-	select {
-	case res := <-ch:
-		return res.target, res.err
-	case <-ctx.Done():
-		return SiteTarget{}, fmt.Errorf("resolve timeout for %q", domain)
+	node, err := ens.NameHash(name)
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("namehash %q: %w", domain, err)
 	}
-}
-
-type ensRecords interface {
-	Contenthash() ([]byte, error)
-	Text(string) (string, error)
-}
-
-func resolveENSRecords(records ensRecords, domain string) (SiteTarget, error) {
-	if raw, err := records.Contenthash(); err == nil && len(raw) > 0 {
-		if target, ok, err := ExtractSiteFromContenthash(raw); err == nil && ok {
-			return target, nil
+	var wire []byte
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 255 {
+			return SiteTarget{}, fmt.Errorf("invalid ENS label length in %q", domain)
 		}
+		wire = append(wire, byte(len(label)))
+		wire = append(wire, label...)
 	}
+	wire = append(wire, 0)
 
-	// Backward-compatible fallback: legacy "adnl" text record (pre-ENSIP-7 setups).
-	if raw, err := records.Text(ADNLRecordKey); err == nil && raw != "" {
-		if id, err := ParseADNLAddress(raw); err == nil {
-			return SiteTarget{Codec: MulticodecADNL, ID: id}, nil
-		}
+	recordCall, err := ensResolutionABI.Pack("contenthash", node)
+	if err != nil {
+		return SiteTarget{}, err
 	}
-	return SiteTarget{}, fmt.Errorf("no ADNL or TON Storage contenthash or %q text record for %q", ADNLRecordKey, domain)
+	call, err := ensResolutionABI.Pack("resolve", wire, recordCall)
+	if err != nil {
+		return SiteTarget{}, err
+	}
+	out, err := r.client.CallContract(ctx, ethereum.CallMsg{To: &ensUniversalResolver, Data: call}, nil)
+	if err != nil {
+		var rpcErr rpc.DataError
+		if errors.As(err, &rpcErr) {
+			encoded, _ := rpcErr.ErrorData().(string)
+			revert, decodeErr := hexutil.Decode(encoded)
+			notFound := ensResolutionABI.Errors["ResolverNotFound"]
+			if decodeErr == nil && bytes.HasPrefix(revert, notFound.ID[:4]) {
+				err = errENSResolverNotFound
+			}
+		}
+		return SiteTarget{}, fmt.Errorf("read ENS contenthash for %q: %w", name, err)
+	}
+	resolved, err := ensResolutionABI.Unpack("resolve", out)
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("decode ENS response for %q: %w", name, err)
+	}
+	value, err := ensResolutionABI.Unpack("contenthash", resolved[0].([]byte))
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("decode ENS contenthash for %q: %w", name, err)
+	}
+	target, ok, err := ExtractSiteFromContenthash(value[0].([]byte))
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("ENS contenthash for %q: %w", name, err)
+	}
+	if !ok {
+		return SiteTarget{}, fmt.Errorf("no ADNL or TON Storage contenthash for %q", name)
+	}
+	return target, nil
 }
 
 func (r *ENSResolver) Close() {
