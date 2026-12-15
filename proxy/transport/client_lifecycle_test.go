@@ -21,7 +21,9 @@ import (
 
 	"github.com/xssnick/tonutils-go/adnl/address"
 	"github.com/xssnick/tonutils-go/adnl/rldp"
+	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tl"
+	"github.com/xssnick/tonutils-go/ton/dns"
 	"github.com/xssnick/tonutils-storage/storage"
 )
 
@@ -119,6 +121,10 @@ type continuationTestRLDP struct {
 
 func (r *continuationTestRLDP) Close() {}
 func (r *continuationTestRLDP) DoQuery(_ context.Context, _ uint64, query, result tl.Serializable) error {
+	if _, ok := query.(Request); ok {
+		*result.(*Response) = Response{StatusCode: 200}
+		return nil
+	}
 	req := query.(GetNextPayloadPart)
 	part := result.(*PayloadPart)
 	switch req.Seqno {
@@ -825,5 +831,48 @@ func TestRetryDoesNotCloseReplacementSharedRLDPClient(t *testing.T) {
 	case <-replacement.closed:
 		t.Fatal("retry closed a replacement shared RLDP client")
 	default:
+	}
+}
+
+type failingSiteResolver struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (r *failingSiteResolver) Resolve(context.Context, string) (*dns.Domain, error) {
+	r.calls.Add(1)
+	return nil, r.err
+}
+
+func TestResolveDomainExhausted(t *testing.T) {
+	pool := liteclient.NewConnectionPool()
+	defer pool.Stop()
+	for want, attempts := range map[error]int32{io.ErrUnexpectedEOF: 5, dns.ErrNoSuchRecord: 1} {
+		r := &failingSiteResolver{err: want}
+		tr := &Transport{pool: pool, resolver: r}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		_, err := tr.resolveDomain(ctx, "example.ton")
+		cancel()
+		if !errors.Is(err, want) || r.calls.Load() != attempts {
+			t.Fatalf("error=%v calls=%d, want %v after %d", err, r.calls.Load(), want, attempts)
+		}
+	}
+}
+
+func TestHTTPBodyReturnsFirstPart(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://example.ton/", nil)
+	resp, err := (&Transport{}).doRldpHttp(&continuationTestRLDP{}, req.Host, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 32)
+	n, err := resp.Body.Read(buf)
+	if err != nil || string(buf[:n]) != "first" {
+		t.Fatalf("first read %q, err=%v", buf[:n], err)
+	}
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil || string(rest) != "second" {
+		t.Fatalf("remainder %q, err=%v", rest, err)
 	}
 }

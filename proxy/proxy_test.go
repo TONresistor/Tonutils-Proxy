@@ -1,14 +1,24 @@
 package proxy
 
 import (
+	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
+	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/adnl/dht"
+	"github.com/xssnick/tonutils-go/tl"
+	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 	"github.com/xssnick/tonutils-proxy/resolver"
 )
 
@@ -111,4 +121,103 @@ func TestIncompleteTONResponseAbortsHTTPStream(t *testing.T) {
 		}
 	}()
 	(&proxy{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://test.ton/", nil))
+}
+
+type dnsTestAPI struct {
+	ton.APIClientWrapped
+	calls    []*address.Address
+	failItem bool
+}
+
+func (a *dnsTestAPI) WaitForBlock(uint32) ton.APIClientWrapped { return a }
+
+func (a *dnsTestAPI) CurrentMasterchainInfo(context.Context) (*ton.BlockIDExt, error) {
+	return &ton.BlockIDExt{SeqNo: 123}, nil
+}
+
+func (a *dnsTestAPI) RunGetMethod(_ context.Context, _ *ton.BlockIDExt, addr *address.Address, method string, args ...any) (*ton.ExecutionResult, error) {
+	a.calls = append(a.calls, addr)
+	if a.failItem && addr.Workchain() == 0 {
+		return nil, dns.ErrNoSuchRecord
+	}
+	name := args[0].(*cell.Slice)
+	bits := name.BitsLeft()
+	if method != "dnsresolve" || (addr.Workchain() == 0 && (bits != 8 || name.MustLoadUInt(8) != 0)) {
+		return nil, fmt.Errorf("unexpected DNS call")
+	}
+	key := sha256.Sum256([]byte("site"))
+	records := cell.NewDict(256)
+	rec := cell.BeginCell().MustStoreUInt(0xad01, 16).MustStoreBigUInt(big.NewInt(1), 256).MustStoreUInt(0, 8).EndCell()
+	if err := records.Set(cell.BeginCell().MustStoreSlice(key[:], 256).EndCell(), cell.BeginCell().MustStoreRef(rec).EndCell()); err != nil {
+		return nil, err
+	}
+	return ton.NewExecutionResult([]any{big.NewInt(int64(bits)), records.AsCell()}), nil
+}
+
+func TestDirectSiteDNS(t *testing.T) {
+	snap := &dnsSnapshot{collection: address.NewAddress(0, 0, make([]byte, 32)), itemCode: cell.BeginCell().EndCell(), block: &ton.BlockIDExt{SeqNo: 123}, fetched: time.Now(), checkAfter: time.Now().Add(time.Minute)}
+	item := snap.itemAddress("example.ton")
+	if item == nil || fmt.Sprintf("%x", item.Data()) != "12a47d37fc4ff377d69b74a756d452348466450caa09faa1610f9836cb566b52" {
+		t.Fatalf("unexpected item %v", item)
+	}
+	for _, name := range []string{"www.ton", "sub.example.ton", "test.t.me", "bad\x00label.ton", strings.Repeat("a", 123) + ".ton"} {
+		if snap.itemAddress(name) != nil {
+			t.Errorf("expected delegation for %q", name)
+		}
+	}
+	root := address.NewAddress(0, 255, make([]byte, 32))
+	for _, fail := range []bool{false, true} {
+		api := &dnsTestAPI{failItem: fail}
+		r := &siteDNS{api: api, root: root, fallback: dns.NewDNSClient(api, root)}
+		r.current.Store(snap)
+		d, err := r.Resolve(t.Context(), "example.ton")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, storage := d.GetSiteRecord()
+		if len(id) != 32 || id[31] != 1 || storage {
+			t.Fatal("wrong site record")
+		}
+		if len(api.calls) == 0 || !api.calls[0].Equals(item) || (!fail && len(api.calls) != 1) || (fail && (len(api.calls) != 2 || !api.calls[1].Equals(root))) {
+			t.Fatalf("unexpected DNS path %v", api.calls)
+		}
+	}
+}
+
+func TestDHTWarmupCoverage(t *testing.T) {
+	seed := make([]byte, 32)
+	ids := warmupKeys(seed)
+	if len(ids) != 4 || string(seed) != string(make([]byte, 32)) {
+		t.Fatalf("warmup returned %d keys, seed %x", len(ids), seed)
+	}
+	var quarters [4]bool
+	for _, id := range ids {
+		h, err := tl.Hash(&dht.Key{ID: id, Name: []byte("address")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if quarters[h[0]>>6] {
+			t.Fatal("duplicate DHT search region")
+		}
+		quarters[h[0]>>6] = true
+	}
+}
+
+func TestFlushTONHeaders(t *testing.T) {
+	original := client
+	t.Cleanup(func() { client = original })
+	for _, contentType := range []string{"text/html", ""} {
+		client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			headers := make(http.Header)
+			if contentType != "" {
+				headers.Set("Content-Type", contentType)
+			}
+			return &http.Response{StatusCode: 200, Header: headers, ContentLength: 4, Body: io.NopCloser(strings.NewReader("body"))}, nil
+		})}
+		rec := httptest.NewRecorder()
+		(&proxy{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.ton/", nil))
+		if rec.Flushed != (contentType != "") || rec.Body.String() != "body" {
+			t.Fatalf("content type %q, flushed=%v body=%q", contentType, rec.Flushed, rec.Body.String())
+		}
+	}
 }
