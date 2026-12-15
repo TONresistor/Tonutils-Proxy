@@ -19,7 +19,8 @@ type payloadStream struct {
 }
 
 type dataStreamer struct {
-	buf []byte
+	buf           []byte
+	returnPartial bool
 
 	parts    chan []byte
 	closer   chan bool
@@ -44,6 +45,11 @@ func (d *dataStreamer) Read(p []byte) (n int, err error) {
 
 	for {
 		if len(d.buf) == 0 {
+			// HTTP readers can consume a short part immediately. Uploads
+			// and storage reads still need the full requested range.
+			if d.returnPartial && n > 0 {
+				return n, nil
+			}
 			select {
 			case d.buf = <-d.parts:
 				if d.buf == nil {

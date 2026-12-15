@@ -1529,9 +1529,7 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	if withPayload {
 		ctx, cancel := context.WithCancel(request.Context())
 		httpResp.Body = &payloadResponseBody{ReadCloser: dr, cancel: cancel}
-		if httpResp.ContentLength > 0 && httpResp.ContentLength < (1<<22) {
-			dr.buf = make([]byte, 0, httpResp.ContentLength)
-		}
+		dr.returnPartial = true
 
 		var flight *quicRequest
 		if q, ok := client.(*quicRequest); ok {
@@ -1605,6 +1603,54 @@ func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *ht
 	}
 }
 
+func (t *Transport) resolveDomain(ctx context.Context, host string) (*dns.Domain, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		domain *dns.Domain
+		err    error
+	}
+	results := make(chan result, 3)
+	node := t.pool.StickyContext(ctx)
+	workers := 0
+	for i := 0; i < cap(results); i++ {
+		if i > 0 {
+			next, err := t.pool.StickyContextNextNodeBalanced(node)
+			if err != nil {
+				break
+			}
+			node = next
+		}
+		workers++
+		go func(sticky context.Context) {
+			var res result
+			for attempt := 0; attempt < 5; attempt++ {
+				timeout := time.Duration(min(i+attempt+1, 3)) * 2 * time.Second
+				attemptCtx, stop := context.WithTimeout(sticky, timeout)
+				res.domain, res.err = t.resolver.Resolve(attemptCtx, host)
+				stop()
+				if res.err == nil || errors.Is(res.err, dns.ErrNoSuchRecord) || ctx.Err() != nil {
+					break
+				}
+			}
+			results <- res
+		}(node)
+	}
+	var lastErr error
+	for range workers {
+		select {
+		case res := <-results:
+			if res.err == nil || errors.Is(res.err, dns.ErrNoSuchRecord) {
+				return res.domain, res.err
+			}
+			lastErr = res.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
 func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error) {
 	var id []byte
 	var inStorage bool
@@ -1621,45 +1667,9 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 		inStorage = true
 	} else {
 		tm := time.Now()
-		lookupCtx, stopLookup := context.WithCancel(ctx)
-		ch := make(chan *dns.Domain, 3)
-		const _MaxResolveRetries = 5
-		for i := 0; i < 3; i++ { // do parallel lookup on diff nodes to speedup
-			go func(i int) {
-				for attempt := 0; attempt < _MaxResolveRetries; attempt++ {
-					// each new thread has bigger timeout, to cover users with high ping
-					resolveCtx, cancel := context.WithTimeout(lookupCtx, time.Duration((i+1)*2)*time.Second)
-					domain, err := t.resolver.Resolve(t.pool.StickyContext(resolveCtx), host)
-					cancel()
-					if err != nil {
-						if lookupCtx.Err() != nil {
-							return
-						}
-
-						if errors.Is(err, dns.ErrNoSuchRecord) {
-							ch <- nil
-							return
-						}
-						log.Error().Err(err).Msg("domain resolve error")
-						continue
-					}
-
-					ch <- domain
-					return
-				}
-			}(i)
-		}
-
-		var domain *dns.Domain
-		select {
-		case domain = <-ch:
-			stopLookup()
-			if domain == nil {
-				return nil, fmt.Errorf("domain %s resolve err: %w", host, dns.ErrNoSuchRecord)
-			}
-		case <-lookupCtx.Done():
-			stopLookup()
-			return nil, fmt.Errorf("failed to resolve domain %s in ton dns", host)
+		domain, err := t.resolveDomain(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("domain %s resolve err: %w", host, err)
 		}
 		log.Info().Str("domain", host).Dur("duration", time.Since(tm)).Msg("resolve domain took")
 
@@ -1681,7 +1691,9 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 	dhtCtx, dhtCancel := context.WithTimeout(ctx, _DHTFindTimeout)
 	defer dhtCancel()
 
+	started := time.Now()
 	addresses, pubKey, err := t.dht.FindAddresses(dhtCtx, id)
+	log.Debug().Str("host", host).Dur("duration", time.Since(started)).Msg("DHT lookup")
 	if err != nil {
 		return nil, fmt.Errorf("failed to find address of %s (%s) in DHT, err: %w", host, hex.EncodeToString(id), err)
 	}

@@ -1,90 +1,125 @@
 package resolver
 
 import (
-	"errors"
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/ethclient"
+	ens "github.com/wealdtech/go-ens/v3"
 )
 
-type mockENSRecords struct {
-	raw       []byte
-	readErr   error
-	text      string
-	textCalls int
-}
-
-func (r *mockENSRecords) Contenthash() ([]byte, error) { return r.raw, r.readErr }
-
-func (r *mockENSRecords) Text(key string) (string, error) {
-	if key != ADNLRecordKey {
-		return "", errors.New("unexpected text record")
-	}
-	r.textCalls++
-	return r.text, nil
-}
-
-func TestResolveENSRecords(t *testing.T) {
+func TestENSResolveSiteViaUniversalResolver(t *testing.T) {
 	id, err := ParseADNLAddress(testADNLHex)
 	if err != nil {
 		t.Fatal(err)
 	}
+	root := []byte("\x07example\x03eth\x00")
 	for _, tc := range []struct {
-		name      string
-		records   mockENSRecords
-		want      SiteTarget
-		wantText  int
-		wantError bool
+		name        string
+		domain      string
+		wire        []byte
+		contenthash []byte
+		want        SiteTarget
+		wantErr     string
 	}{
 		{
-			name:    "ADNL contenthash takes priority",
-			records: mockENSRecords{raw: EncodeContenthash(MulticodecADNL, id[:]), text: testADNLHex},
-			want:    SiteTarget{Codec: MulticodecADNL, ID: id},
+			name: "ADNL root", domain: "Example.eth", wire: root,
+			contenthash: EncodeContenthash(MulticodecADNL, id[:]),
+			want:        SiteTarget{Codec: MulticodecADNL, ID: id},
 		},
 		{
-			name:    "storage contenthash takes priority over legacy ADNL",
-			records: mockENSRecords{raw: EncodeContenthash(MulticodecTONStorage, id[:]), text: testADNLHex},
-			want:    SiteTarget{Codec: MulticodecTONStorage, ID: id},
+			name: "TON Storage subdomain", domain: "Site.Example.eth", wire: []byte("\x04site\x07example\x03eth\x00"),
+			contenthash: EncodeContenthash(MulticodecTONStorage, id[:]),
+			want:        SiteTarget{Codec: MulticodecTONStorage, ID: id},
 		},
 		{
-			name:     "missing contenthash falls back to legacy ADNL",
-			records:  mockENSRecords{text: "0x" + testADNLHex},
-			want:     SiteTarget{Codec: MulticodecADNL, ID: id},
-			wantText: 1,
+			name: "missing contenthash", domain: "Example.eth", wire: root,
+			wantErr: "empty contenthash",
 		},
 		{
-			name:     "contenthash RPC error preserves legacy fallback",
-			records:  mockENSRecords{readErr: errors.New("no contenthash support"), text: testADNLHex},
-			want:     SiteTarget{Codec: MulticodecADNL, ID: id},
-			wantText: 1,
+			name: "unrelated codec", domain: "Example.eth", wire: root,
+			contenthash: EncodeContenthash(0xe3, id[:]),
+			wantErr:     "no ADNL or TON Storage contenthash",
 		},
 		{
-			name:     "unrelated contenthash preserves legacy fallback",
-			records:  mockENSRecords{raw: EncodeContenthash(0xe3, id[:]), text: testADNLHex},
-			want:     SiteTarget{Codec: MulticodecADNL, ID: id},
-			wantText: 1,
-		},
-		{
-			name:      "malformed bag ID is not resolved",
-			records:   mockENSRecords{raw: EncodeContenthash(MulticodecTONStorage, id[:31])},
-			wantText:  1,
-			wantError: true,
-		},
-		{
-			name:      "invalid legacy ADNL is not resolved",
-			records:   mockENSRecords{text: "not-an-address"},
-			wantText:  1,
-			wantError: true,
+			name: "malformed bag ID", domain: "Example.eth", wire: root,
+			contenthash: EncodeContenthash(MulticodecTONStorage, id[:31]),
+			wantErr:     "invalid site payload length",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := resolveENSRecords(&tc.records, "site.eth")
-			if (err != nil) != tc.wantError {
-				t.Fatalf("error = %v, want error = %v", err, tc.wantError)
+			node, err := ens.NameHash(tc.domain)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got != tc.want {
-				t.Errorf("target = %+v, want %+v", got, tc.want)
+			inner, err := ensResolutionABI.Pack("contenthash", node)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tc.records.textCalls != tc.wantText {
-				t.Errorf("text reads = %d, want %d", tc.records.textCalls, tc.wantText)
+			request, err := ensResolutionABI.Pack("resolve", tc.wire, inner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := ensResolutionABI.Methods["contenthash"].Outputs.Pack(tc.contenthash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := ensResolutionABI.Methods["resolve"].Outputs.Pack(record, common.Address{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var req struct {
+					ID     json.RawMessage
+					Method string
+					Params []json.RawMessage
+				}
+				var call struct {
+					To    common.Address
+					Input hexutil.Bytes
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+					req.Method != "eth_call" || len(req.Params) != 2 ||
+					json.Unmarshal(req.Params[0], &call) != nil || call.To != ensUniversalResolver {
+					http.Error(w, "expected an eth_call to the universal resolver", http.StatusBadRequest)
+					return
+				}
+				if !bytes.Equal(call.Input, request) {
+					http.Error(w, "expected contenthash lookup", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": hexutil.Bytes(result)})
+			}))
+			defer server.Close()
+
+			client, err := ethclient.DialContext(t.Context(), server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolver := &ENSResolver{client: client}
+			defer resolver.Close()
+			target, err := resolver.ResolveSite(tc.domain)
+			if calls.Load() != 1 {
+				t.Fatalf("expected one contenthash lookup, got %d calls", calls.Load())
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ResolveSite error = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if target != tc.want {
+				t.Fatalf("ResolveSite = %+v, want %+v", target, tc.want)
 			}
 		})
 	}

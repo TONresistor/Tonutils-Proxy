@@ -22,6 +22,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/ton/dns"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 	"github.com/xssnick/tonutils-proxy/internal/quicwire"
 	"github.com/xssnick/tonutils-proxy/proxy/transport"
 	"github.com/xssnick/tonutils-proxy/resolver"
@@ -177,6 +178,14 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 
 	copyHeader(wr.Header(), resp.Header)
 	wr.WriteHeader(resp.StatusCode)
+	// The body needs a separate TON query. Let the browser process the
+	// response headers while the first payload is in flight.
+	if tonSite && req.Method == http.MethodGet && resp.StatusCode == http.StatusOK &&
+		resp.ContentLength != 0 && resp.Header.Get("Content-Type") != "" {
+		if f, ok := wr.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
 	if _, err := io.Copy(wr, io.LimitReader(resp.Body, 100<<20)); err != nil {
 		log.Debug().Err(err).Str("url", req.URL.String()).Msg("response copy interrupted")
 		if tonSite {
@@ -269,6 +278,9 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		return fmt.Errorf("failed to init TON DNS resolver: %w", err)
 	}
 	defer connPool.Stop()
+	dnsCtx, stopDNS := context.WithCancel(ctx)
+	defer stopDNS()
+	go dnsClient.refresh(dnsCtx)
 
 	// Initialize multi-chain resolver (ENS, etc.)
 	var multiRes *resolver.MultiResolver
@@ -472,11 +484,23 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	}
 	defer gateway.Close()
 
-	dhtClient, err := dht.NewClientFromConfig(gateway, lsCfg)
+	dhtCfg := *lsCfg
+	direct := tunCfg == nil || tunCfg.TunnelSectionsNum < 2
+	if dhtCfg.DHT.A == 3 && dhtCfg.DHT.K == 6 {
+		dhtCfg.DHT.A = 6
+		if direct {
+			dhtCfg.DHT.A = 8
+		}
+	}
+	dhtClient, err := dht.NewClientFromConfig(gateway, &dhtCfg)
 	if err != nil {
 		return fmt.Errorf("failed to init DHT client: %w", err)
 	}
 	defer dhtClient.Close()
+
+	warmCtx, stopWarmup := context.WithCancel(ctx)
+	defer stopWarmup()
+	go warmDHT(warmCtx, dhtClient, gateway.GetID(), direct)
 
 	report(State{
 		Type:  "loading",
@@ -594,7 +618,47 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	return err
 }
 
-func initDNSResolver(cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, *dns.Client, error) {
+// FindAddresses routes by the hash of the TL key, not the raw ADNL ID.
+// Cover each quarter of the key space without querying actual site IDs.
+func warmupKeys(seed []byte) [][]byte {
+	var keys [][]byte
+	var seen [4]bool
+	for i := 0; i < 64 && len(keys) < len(seen); i++ {
+		id := bytes.Clone(seed)
+		id[0] ^= byte(i)
+		hash, err := tl.Hash(&dht.Key{ID: id, Name: []byte("address")})
+		if err != nil {
+			break
+		}
+		quarter := hash[0] >> 6
+		if !seen[quarter] {
+			seen[quarter] = true
+			keys = append(keys, id)
+		}
+	}
+	return keys
+}
+
+func warmDHT(ctx context.Context, client *dht.Client, seed []byte, direct bool) {
+	keys := [][]byte{seed}
+	timeout := 250 * time.Millisecond
+	if direct {
+		keys = warmupKeys(seed)
+		timeout = 450 * time.Millisecond
+	}
+	// Keep one lookup in flight at a time. Tunnels retain a single probe.
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			return
+		}
+		probe, cancel := context.WithTimeout(ctx, timeout)
+		_, _, _ = client.FindAddresses(probe, key)
+		cancel()
+	}
+	log.Debug().Int("nodes", client.ActiveNodesCount()).Msg("DHT warm")
+}
+
+func initDNSResolver(cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, *siteDNS, error) {
 	pool := liteclient.NewConnectionPool()
 
 	err := pool.AddConnectionsFromConfig(context.Background(), cfg)
@@ -617,7 +681,129 @@ func initDNSResolver(cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, 
 		return nil, nil, err
 	}
 
-	return pool, dns.NewDNSClient(api, root), nil
+	return pool, &siteDNS{api: api, root: root, fallback: dns.NewDNSClient(api, root)}, nil
+}
+
+type siteDNS struct {
+	api        ton.APIClientWrapped
+	root       *address.Address
+	fallback   *dns.Client
+	current    atomic.Pointer[dnsSnapshot]
+	lastLookup atomic.Int64
+}
+
+type dnsSnapshot struct {
+	block      *ton.BlockIDExt
+	fetched    time.Time
+	collection *address.Address
+	itemCode   *cell.Cell
+	checkAfter time.Time
+}
+
+// Only use the known root and collection layouts. Other networks and
+// upgraded contracts continue through the standard DNS client.
+func (r *siteDNS) loadCollection(ctx context.Context, b *ton.BlockIDExt) (*address.Address, *cell.Cell, error) {
+	const rootCode = "9ffe14989a82dd5e0ec22a6f2a14f784a72c347d7552c6f220d9c3e13b7e2778"
+	const collectionCode = "eec5bbc25065628799468860d8fd48031585f649c32fa382c888ba48831625a3"
+	root, err := r.api.GetAccount(ctx, b, r.root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if root.Code == nil || root.Data == nil || hex.EncodeToString(root.Code.Hash()) != rootCode {
+		return nil, nil, errors.New("unsupported DNS root")
+	}
+	data, err := root.Data.BeginParse()
+	if err != nil {
+		return nil, nil, err
+	}
+	addr, err := data.LoadAddr()
+	if err != nil || addr.Type() != address.StdAddress || addr.Workchain() != 0 {
+		return nil, nil, errors.New("invalid .ton collection")
+	}
+	collection, err := r.api.GetAccount(ctx, b, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if collection.Code == nil || collection.Data == nil || hex.EncodeToString(collection.Code.Hash()) != collectionCode {
+		return nil, nil, errors.New("unsupported .ton collection")
+	}
+	code, err := collection.Data.PeekRef(1)
+	return addr, code, err
+}
+
+func (r *siteDNS) refresh(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	r.lastLookup.Store(time.Now().Unix())
+	var snap dnsSnapshot
+	for {
+		if time.Now().Unix()-r.lastLookup.Load() < 60 {
+			refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			sticky := r.api.Client().StickyContext(refreshCtx)
+			if b, err := r.api.GetMasterchainInfo(sticky); err == nil {
+				snap.block, snap.fetched = b, time.Now()
+				if time.Now().After(snap.checkAfter) {
+					snap.collection, snap.itemCode, err = r.loadCollection(sticky, b)
+					snap.checkAfter = time.Now().Add(5 * time.Minute)
+					if err != nil {
+						log.Debug().Err(err).Msg("DNS shortcut unavailable")
+						snap.checkAfter = time.Now().Add(30 * time.Second)
+					}
+				}
+				next := snap
+				r.current.Store(&next)
+			}
+			cancel()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *dnsSnapshot) itemAddress(host string) *address.Address {
+	label, ok := strings.CutSuffix(host, ".ton")
+	// Short aliases such as www.ton and subdomains require root delegation.
+	if !ok || len(label) < 4 || len(label) > 122 || strings.ContainsAny(label, ".\x00") || s.itemCode == nil {
+		return nil
+	}
+	// The collection uses HASHSU on the label slice, then hashes StateInit.
+	index := cell.BeginCell().MustStoreSlice([]byte(label), uint(len(label)*8)).EndCell().Hash()
+	data := cell.BeginCell().MustStoreSlice(index, 256).MustStoreAddr(s.collection).EndCell()
+	return (tlb.StateInit{Code: s.itemCode, Data: data}).CalcAddress(0)
+}
+
+func (r *siteDNS) Resolve(ctx context.Context, host string) (*dns.Domain, error) {
+	r.lastLookup.Store(time.Now().Unix())
+	s := r.current.Load()
+	if s == nil || time.Now().After(s.checkAfter) {
+		return r.fallback.Resolve(ctx, host)
+	}
+	block := s.block
+	if time.Since(s.fetched) > 2*time.Second {
+		var err error
+		block, err = r.api.CurrentMasterchainInfo(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if item := s.itemAddress(host); item != nil {
+		// An empty label encodes the single zero byte expected by the item.
+		domain, err := dns.NewDNSClient(r.api, item).ResolveAtBlock(ctx, "", block)
+		if err == nil {
+			if id, _ := domain.GetSiteRecord(); len(id) == 32 {
+				log.Debug().Str("domain", host).Msg("direct DNS")
+				return domain, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return r.fallback.Resolve(ctx, host)
+	}
+	return r.fallback.ResolveAtBlock(ctx, host, block)
 }
 
 // discoverTunnelNodes creates a temporary DHT client, queries for tunnel relay
