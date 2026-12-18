@@ -39,6 +39,7 @@ import (
 )
 
 const (
+	responseWriteTimeout      = 120 * time.Second
 	tunnelNodesCacheTTL       = 1 * time.Hour
 	dhtDiscoverInitialBackoff = 500 * time.Millisecond
 	dhtDiscoverAttemptTimeout = 8 * time.Second
@@ -89,6 +90,29 @@ type proxy struct {
 }
 
 var client *http.Client
+
+// Expose only Write so io.Copy cannot bypass deadline renewal via ReaderFrom.
+type idleResponseWriter struct {
+	dst        http.ResponseWriter
+	controller *http.ResponseController
+	timeout    time.Duration
+}
+
+func (w idleResponseWriter) renew() error {
+	err := w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
+}
+
+func (w idleResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 && err == nil {
+		err = w.renew()
+	}
+	return n, err
+}
 
 func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 	if req.URL.Scheme == "" {
@@ -176,8 +200,15 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 
 	delHopHeaders(resp.Header)
 
+	bodyWriter := idleResponseWriter{dst: wr, controller: http.NewResponseController(wr), timeout: responseWriteTimeout}
+	if err := bodyWriter.renew(); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 	copyHeader(wr.Header(), resp.Header)
 	wr.WriteHeader(resp.StatusCode)
+	if req.Method == http.MethodHead {
+		return
+	}
 	// The body needs a separate TON query. Let the browser process the
 	// response headers while the first payload is in flight.
 	if tonSite && req.Method == http.MethodGet && resp.StatusCode == http.StatusOK &&
@@ -186,7 +217,7 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 			f.Flush()
 		}
 	}
-	if _, err := io.Copy(wr, io.LimitReader(resp.Body, 100<<20)); err != nil {
+	if _, err := io.Copy(bodyWriter, resp.Body); err != nil {
 		log.Debug().Err(err).Str("url", req.URL.String()).Msg("response copy interrupted")
 		if tonSite {
 			panic(http.ErrAbortHandler) // Headers are already committed.
@@ -593,7 +624,7 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		Addr:              addr,
 		Handler:           &proxy{blockHttp: blockHttp, version: versionAndDevice, multiResolver: multiRes},
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      responseWriteTimeout, // initial deadline, renewed while streaming
 		IdleTimeout:       60 * time.Second,
 	}
 

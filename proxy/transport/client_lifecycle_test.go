@@ -915,3 +915,21 @@ func TestSharedDHTRoute(t *testing.T) {
 		t.Fatalf("expired route reused: %v", err)
 	}
 }
+
+func TestStorageHeadUsesMetadataOnly(t *testing.T) {
+	const name = "index.html"
+	torrent := storage.NewTorrent("", NewVirtualStorage(), nil)
+	torrent.Info = &storage.TorrentInfo{PieceSize: 1024, FileSize: 7079}
+	torrent.Header = &storage.TorrentHeader{FilesCount: 1, TotalNameSize: uint64(len(name)), NameIndex: []uint64{uint64(len(name))}, DataIndex: []uint64{7079}, Names: []byte(name)}
+	for _, rng := range []string{"", "bytes=100-199"} {
+		req := httptest.NewRequest(http.MethodHead, "http://site.bag/", nil)
+		req.Header.Set("Range", rng)
+		resp, err := (&Transport{}).doTorrent(&bagInfo{torrent: torrent}, req, &siteInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != 200 || resp.Body != http.NoBody || resp.Header.Get("Content-Length") != "7079" || resp.ContentLength != 7079 || resp.Header.Get("Accept-Ranges") != "bytes" {
+			t.Fatalf("HEAD: %+v", resp)
+		}
+	}
+}

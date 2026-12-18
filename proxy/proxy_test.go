@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/xssnick/tonutils-go/address"
@@ -227,5 +229,113 @@ func TestDirectStartupDNSFailure(t *testing.T) {
 	err := RunProxyWithConfig(context.Background(), "127.0.0.1:0", nil, nil, true, "test", &liteclient.GlobalConfig{}, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "failed to init TON DNS resolver") {
 		t.Fatalf("unexpected startup result: %v", err)
+	}
+}
+
+type countingResponse struct {
+	*httptest.ResponseRecorder
+	n int64
+}
+
+func (w *countingResponse) Write(b []byte) (int, error) { w.n += int64(len(b)); return len(b), nil }
+
+type fillReader struct{}
+
+func (fillReader) Read(b []byte) (int, error) { return len(b), nil }
+
+func TestLargeTONResponse(t *testing.T) {
+	original := client
+	t.Cleanup(func() { client = original })
+	const size = 101 << 20
+	for _, tc := range []struct {
+		method       string
+		status       int
+		length, want int64
+	}{
+		{http.MethodGet, 200, size, size},
+		{http.MethodGet, 200, -1, size},
+		{http.MethodGet, 206, size, size},
+		{http.MethodHead, 200, size, 0},
+	} {
+		client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			h := make(http.Header)
+			if tc.length >= 0 {
+				h.Set("Content-Length", fmt.Sprint(tc.length))
+			}
+			return &http.Response{StatusCode: tc.status, Header: h, ContentLength: tc.length, Body: io.NopCloser(io.LimitReader(fillReader{}, size))}, nil
+		})}
+		w := &countingResponse{ResponseRecorder: httptest.NewRecorder()}
+		(&proxy{}).ServeHTTP(w, httptest.NewRequest(tc.method, "http://example.ton/", nil))
+		if w.Code != tc.status || w.n != tc.want {
+			t.Fatalf("%+v: got %d, %d bytes", tc, w.Code, w.n)
+		}
+	}
+}
+
+type deadlineResponse struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *deadlineResponse) SetWriteDeadline(t time.Time) error {
+	w.deadline = t
+	return nil
+}
+
+func TestResponseDeadlineFollowsProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dst := &deadlineResponse{ResponseRecorder: httptest.NewRecorder()}
+		w := idleResponseWriter{dst: dst, controller: http.NewResponseController(dst), timeout: responseWriteTimeout}
+		if err := w.renew(); err != nil {
+			t.Fatal(err)
+		}
+		initial := dst.deadline
+		for range 3 {
+			time.Sleep(50 * time.Second)
+			if !time.Now().Before(dst.deadline) {
+				t.Fatal("active response expired")
+			}
+			if _, err := w.Write([]byte("part")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !time.Now().After(initial) || time.Until(dst.deadline) != responseWriteTimeout {
+			t.Fatal("deadline did not follow writes")
+		}
+		last := dst.deadline
+		time.Sleep(time.Second)
+		if _, err := w.Write(nil); err != nil || !dst.deadline.Equal(last) {
+			t.Fatal("empty write extended deadline")
+		}
+	})
+}
+
+func TestResponseDeadlineStopsBlockedWrite(t *testing.T) {
+	result := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(dst http.ResponseWriter, _ *http.Request) {
+		w := idleResponseWriter{dst: dst, controller: http.NewResponseController(dst), timeout: 200 * time.Millisecond}
+		if err := w.renew(); err != nil {
+			result <- err
+			return
+		}
+		_, err := io.Copy(w, fillReader{})
+		result <- err
+	}))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.ton\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+			t.Fatalf("expected write timeout, got %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("writer remained blocked")
 	}
 }

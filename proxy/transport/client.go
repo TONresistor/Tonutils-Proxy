@@ -1233,7 +1233,11 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 		typ = "application/octet-stream"
 	}
 
-	hasRange, from, to, err := t.parseRange(request, fileInfo.Size)
+	var hasRange bool
+	var from, to uint64
+	if request.Method != http.MethodHead {
+		hasRange, from, to, err = t.parseRange(request, fileInfo.Size)
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("invalid range")
 
@@ -1248,27 +1252,6 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 			Trailer:       map[string][]string{},
 			Request:       request,
 		}, nil
-	}
-
-	pieces := make([]byte, bag.torrent.Info.PiecesNum())
-	piecesMap := make(map[uint32]bool, fileInfo.ToPiece-fileInfo.FromPiece+1)
-
-	var offFrom, offTo uint64 = 0, 0
-	for piece := fileInfo.FromPiece; fileInfo.Size > 0 && piece <= fileInfo.ToPiece; piece++ {
-		sz := bag.torrent.Info.PieceSize
-		if piece == fileInfo.ToPiece {
-			sz = fileInfo.ToPieceOffset
-		}
-		if piece == fileInfo.FromPiece {
-			sz -= fileInfo.FromPieceOffset
-		}
-
-		offTo += uint64(sz)
-		if offTo >= from && offFrom <= to {
-			pieces[piece] = 1
-			piecesMap[piece] = true
-		}
-		offFrom = offTo
 	}
 
 	httpResp := &http.Response{
@@ -1296,6 +1279,31 @@ func (t *Transport) doTorrent(bag *bagInfo, request *http.Request, si *siteInfo)
 		httpResp.Header.Set("Accept-Ranges", "bytes")
 	}
 	httpResp.Header.Set("Content-Type", typ)
+
+	if request.Method == http.MethodHead {
+		return httpResp, nil
+	}
+
+	pieces := make([]byte, bag.torrent.Info.PiecesNum())
+	piecesMap := make(map[uint32]bool, fileInfo.ToPiece-fileInfo.FromPiece+1)
+
+	var offFrom, offTo uint64 = 0, 0
+	for piece := fileInfo.FromPiece; fileInfo.Size > 0 && piece <= fileInfo.ToPiece; piece++ {
+		sz := bag.torrent.Info.PieceSize
+		if piece == fileInfo.ToPiece {
+			sz = fileInfo.ToPieceOffset
+		}
+		if piece == fileInfo.FromPiece {
+			sz -= fileInfo.FromPieceOffset
+		}
+
+		offTo += uint64(sz)
+		if offTo >= from && offFrom <= to {
+			pieces[piece] = 1
+			piecesMap[piece] = true
+		}
+		offFrom = offTo
+	}
 
 	if len(piecesMap) > 0 {
 		fetch := storage.NewPreFetcher(request.Context(), bag.torrent, func(event storage.Event) {}, 64, pieces)
@@ -1530,7 +1538,7 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 		}
 	}
 
-	withPayload := !res.NoPayload && (httpResp.StatusCode < 300 || httpResp.StatusCode >= 400)
+	withPayload := request.Method != http.MethodHead && !res.NoPayload && (httpResp.StatusCode < 300 || httpResp.StatusCode >= 400)
 
 	dr := newDataStreamer()
 	httpResp.Body = dr
