@@ -273,32 +273,56 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	})
 
 	log.Info().Msg("Initializing DNS resolver...")
-	connPool, dnsClient, err := initDNSResolver(lsCfg)
-	if err != nil {
-		return fmt.Errorf("failed to init TON DNS resolver: %w", err)
-	}
-	defer connPool.Stop()
-	dnsCtx, stopDNS := context.WithCancel(ctx)
-	defer stopDNS()
-	go dnsClient.refresh(dnsCtx)
-
-	// Initialize multi-chain resolver (ENS, etc.)
+	direct := tunCfg == nil || tunCfg.TunnelSectionsNum < 2
+	var connPool *liteclient.ConnectionPool
+	var dnsClient *siteDNS
+	var dnsErr error
 	var multiRes *resolver.MultiResolver
-	var warnings []string
-	if multiChainCfg != nil {
-		multiRes, warnings = resolver.InitAll(multiChainCfg.RPCOverrides, multiChainCfg.Disabled)
+	dnsCtx, stopDNS := context.WithCancel(ctx)
+	dnsReady := make(chan struct{})
+	startDNS := func() {
+		defer close(dnsReady)
+		connPool, dnsClient, dnsErr = initDNSResolver(dnsCtx, lsCfg)
+		if dnsErr != nil {
+			return
+		}
+		go dnsClient.refresh(dnsCtx)
+		// Keep DNS snapshot preparation concurrent with the other resolvers.
+		var warnings []string
+		if multiChainCfg != nil {
+			multiRes, warnings = resolver.InitAll(multiChainCfg.RPCOverrides, multiChainCfg.Disabled)
+		} else {
+			multiRes, warnings = resolver.InitAll(nil, nil)
+		}
+		for _, w := range warnings {
+			log.Warn().Str("warning", w).Msg("chain resolver init failed")
+		}
+		if tlds := multiRes.EnabledTLDs(); len(tlds) > 0 {
+			log.Info().Strs("tlds", tlds).Msg("Multi-chain resolver initialized")
+		} else {
+			log.Warn().Msg("No multi-chain resolvers available, only TON domains will work")
+		}
+	}
+	// Direct ADNL and DHT setup do not depend on the DNS root. Keep
+	// tunnel startup ordered so DNS errors surface before relay discovery.
+	if direct {
+		go startDNS()
 	} else {
-		multiRes, warnings = resolver.InitAll(nil, nil)
+		startDNS()
 	}
-	for _, w := range warnings {
-		log.Warn().Str("warning", w).Msg("chain resolver init failed")
+	defer func() {
+		stopDNS()
+		<-dnsReady
+		if multiRes != nil {
+			multiRes.Close()
+		}
+		if connPool != nil {
+			connPool.Stop()
+		}
+	}()
+	if !direct && dnsErr != nil {
+		return fmt.Errorf("failed to init TON DNS resolver: %w", dnsErr)
 	}
-	if tlds := multiRes.EnabledTLDs(); len(tlds) > 0 {
-		log.Info().Strs("tlds", tlds).Msg("Multi-chain resolver initialized")
-	} else {
-		log.Warn().Msg("No multi-chain resolvers available, only TON domains will work")
-	}
-	defer multiRes.Close()
 
 	var gate *adnl.Gateway
 	var netMgr adnl.NetManager
@@ -485,7 +509,6 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	defer gateway.Close()
 
 	dhtCfg := *lsCfg
-	direct := tunCfg == nil || tunCfg.TunnelSectionsNum < 2
 	if dhtCfg.DHT.A == 3 && dhtCfg.DHT.K == 6 {
 		dhtCfg.DHT.A = 6
 		if direct {
@@ -501,6 +524,11 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	warmCtx, stopWarmup := context.WithCancel(ctx)
 	defer stopWarmup()
 	go warmDHT(warmCtx, dhtClient, gateway.GetID(), direct)
+
+	<-dnsReady
+	if dnsErr != nil {
+		return fmt.Errorf("failed to init TON DNS resolver: %w", dnsErr)
+	}
 
 	report(State{
 		Type:  "loading",
@@ -658,11 +686,12 @@ func warmDHT(ctx context.Context, client *dht.Client, seed []byte, direct bool) 
 	log.Debug().Int("nodes", client.ActiveNodesCount()).Msg("DHT warm")
 }
 
-func initDNSResolver(cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, *siteDNS, error) {
+func initDNSResolver(ctx context.Context, cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, *siteDNS, error) {
 	pool := liteclient.NewConnectionPool()
 
-	err := pool.AddConnectionsFromConfig(context.Background(), cfg)
+	err := pool.AddConnectionsFromConfig(ctx, cfg)
 	if err != nil {
+		pool.Stop()
 		return nil, nil, err
 	}
 
@@ -670,14 +699,20 @@ func initDNSResolver(cfg *liteclient.GlobalConfig) (*liteclient.ConnectionPool, 
 
 	var root *address.Address
 	for i := 0; i < 5; i++ { // retry to absorb transient "block not found" from liteserver at startup
-		root, err = dns.GetRootContractAddr(context.Background(), api)
+		root, err = dns.GetRootContractAddr(ctx, api)
 		if err != nil {
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				pool.Stop()
+				return nil, nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
 			continue
 		}
 		break
 	}
 	if err != nil {
+		pool.Stop()
 		return nil, nil, err
 	}
 

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/rldp"
 	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tl"
@@ -585,13 +586,17 @@ func TestPrepareSiteUsesCurrentPooledRLDPInfo(t *testing.T) {
 
 	now := time.Now().Unix()
 	serverKey := ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))
+	id, err := tl.Hash(&keys.PublicKeyED25519{Key: serverKey})
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := &rldpInfo{ID: serverKey, Addr: "127.0.0.1:12336", LastUsed: now, references: 1}
 	client := &lifecycleTestRLDP{closed: make(chan struct{})}
 	current := &rldpInfo{ID: serverKey, Addr: "127.0.0.1:12336", ActiveClient: client, LastUsed: now}
 	site := &siteInfo{Actor: old, LastUsed: now, LastSuccess: now}
 	transport := &Transport{
 		activeSites: map[string]*siteInfo{"site.ton": site},
-		rldpClients: map[string]*rldpInfo{strings.Repeat("00", ed25519.PublicKeySize): current},
+		rldpClients: map[string]*rldpInfo{string(id): current},
 		globalCtx:   ctx,
 	}
 	request := &http.Request{
@@ -874,5 +879,39 @@ func TestHTTPBodyReturnsFirstPart(t *testing.T) {
 	rest, err := io.ReadAll(resp.Body)
 	if err != nil || string(rest) != "second" {
 		t.Fatalf("remainder %q, err=%v", rest, err)
+	}
+}
+
+func TestSharedDHTRoute(t *testing.T) {
+	f := newQUICFixture(t, CapabilityRLDP2, false, false)
+	d := f.transport.dht.(*quicTestDHT)
+	expiry := time.Now().Add(30 * time.Second).Unix()
+	d.addresses.ExpireAt = int32(expiry)
+	first, err := f.transport.resolve(context.Background(), f.host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := first.(*rldpInfo)
+	d.findErr = errors.New("DHT unavailable")
+	second, err := f.transport.resolve(context.Background(), f.host)
+	if err != nil || second != first {
+		t.Fatalf("route not reused: %v", err)
+	}
+	peer.mx.Lock()
+	until := peer.addressUntil
+	peer.mx.Unlock()
+	if until.Unix() != expiry {
+		t.Fatalf("unexpected expiration %v", until)
+	}
+	peer.refreshAddress.Store(true)
+	if _, err = f.transport.resolve(context.Background(), f.host); !errors.Is(err, d.findErr) {
+		t.Fatalf("refresh skipped: %v", err)
+	}
+	peer.refreshAddress.Store(false)
+	peer.mx.Lock()
+	peer.addressUntil = time.Now().Add(-time.Second)
+	peer.mx.Unlock()
+	if _, err = f.transport.resolve(context.Background(), f.host); !errors.Is(err, d.findErr) {
+		t.Fatalf("expired route reused: %v", err)
 	}
 }

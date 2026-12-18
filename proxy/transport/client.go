@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/address"
+	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/adnl/quic"
 	"github.com/xssnick/tonutils-go/adnl/rldp"
 	"github.com/xssnick/tonutils-go/liteclient"
@@ -181,6 +182,7 @@ type rldpInfo struct {
 	mx sync.Mutex
 
 	refreshAddress atomic.Bool
+	addressUntil   time.Time // fixed deadline from the last successful DHT lookup
 	ActiveClient   RLDP
 	LastUsed       int64
 	references     int64
@@ -579,7 +581,11 @@ func (t *Transport) getOrConnectRLDP(key ed25519.PublicKey, addr string) (*rldpI
 }
 
 func (t *Transport) getOrConnectHTTP(key ed25519.PublicKey, addr, quicAddr string, advertised ...string) (*rldpInfo, error) {
-	id := hex.EncodeToString(key)
+	peerID, err := tl.Hash(&keys.PublicKeyED25519{Key: key})
+	if err != nil {
+		return nil, err
+	}
+	id := string(peerID)
 	t.mx.Lock()
 	if t.rldpClients == nil {
 		t.rldpClients = map[string]*rldpInfo{}
@@ -639,18 +645,11 @@ func (t *Transport) getOrConnectHTTP(key ed25519.PublicKey, addr, quicAddr strin
 	return info, nil
 }
 
-func (t *Transport) lastRLDPAddress(key ed25519.PublicKey) string {
-	id := hex.EncodeToString(key)
+func (t *Transport) pooledPeer(id []byte) *rldpInfo {
 	t.mx.RLock()
-	info := t.rldpClients[id]
+	info := t.rldpClients[string(id)]
 	t.mx.RUnlock()
-	if info == nil {
-		return ""
-	}
-
-	info.mx.Lock()
-	defer info.mx.Unlock()
-	return info.Addr
+	return info
 }
 
 func orderedRLDPAddresses(addresses []string, lastUsed string) []string {
@@ -694,6 +693,7 @@ func (t *Transport) removeRLDP(info *rldpInfo, rl RLDP) func() {
 		info.mx.Lock()
 		if info.ActiveClient == rl {
 			info.ActiveClient = nil
+			info.addressUntil = time.Time{}
 		}
 		info.mx.Unlock()
 	}
@@ -707,6 +707,7 @@ func (r *rldpInfo) destroyClient(rl RLDP, addr string) bool {
 		return false
 	}
 	r.ActiveClient = nil
+	r.addressUntil = time.Time{}
 	r.mx.Unlock()
 	rl.Close()
 	return true
@@ -1002,7 +1003,15 @@ func (t *Transport) prepareSite(site *siteInfo, request *http.Request) (prepared
 	// Losing a live route can mean that the exit moved. Recheck on demand
 	// without waiting for normal cache expiry or replaying the failed request.
 	info, _ := site.Actor.(*rldpInfo)
-	recheck := info != nil && info.refreshAddress.Swap(false)
+	var recheck bool
+	if info != nil && info.refreshAddress.Load() {
+		info.mx.Lock()
+		recheck = info.refreshAddress.Swap(false)
+		if recheck {
+			info.addressUntil = time.Time{}
+		}
+		info.mx.Unlock()
+	}
 	if site.Actor == nil || shouldRefresh || recheck {
 		next, err := t.resolve(request.Context(), host)
 		if err != nil {
@@ -1694,6 +1703,22 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 		return bag, nil
 	}
 
+	// DNS still runs for each domain. Only reuse a live peer with the same
+	// ADNL identity, never a negative result or a stale route.
+	var lastAddr string
+	if peer := t.pooledPeer(id); peer != nil {
+		peer.mx.Lock()
+		lastAddr = peer.Addr
+		reuse := peer.ActiveClient != nil && !peer.refreshAddress.Load() && time.Now().Before(peer.addressUntil)
+		if reuse {
+			atomic.StoreInt64(&peer.LastUsed, time.Now().Unix())
+		}
+		peer.mx.Unlock()
+		if reuse {
+			log.Debug().Str("host", host).Msg("DHT cache hit")
+			return peer, nil
+		}
+	}
 	log.Info().Str("host", host).Str("node", hex.EncodeToString(id)).Msg("resolving ton site address")
 
 	dhtCtx, dhtCancel := context.WithTimeout(ctx, _DHTFindTimeout)
@@ -1712,7 +1737,7 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 
 	log.Info().Str("host", host).Str("node", hex.EncodeToString(id)).Msg("server address resolved")
 
-	candidates := orderedRLDPAddresses(rldpAddresses(addresses.Addresses), t.lastRLDPAddress(pubKey))
+	candidates := orderedRLDPAddresses(rldpAddresses(addresses.Addresses), lastAddr)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("failed to connect to host %s, DHT record has no valid addresses", host)
 	}
@@ -1758,6 +1783,12 @@ func (t *Transport) resolve(ctx context.Context, host string) (_ any, err error)
 		info = candidate
 		info.mx.Lock()
 		addr = info.Addr
+		if slices.Contains(candidates, addr) && info.ActiveClient != nil {
+			info.addressUntil = started.Add(time.Minute)
+			if expires := time.Unix(int64(addresses.ExpireAt), 0); addresses.ExpireAt > 0 && expires.Before(info.addressUntil) {
+				info.addressUntil = expires
+			}
+		}
 		info.mx.Unlock()
 		break
 	}

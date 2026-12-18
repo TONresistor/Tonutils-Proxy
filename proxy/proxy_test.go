@@ -15,6 +15,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/adnl/dht"
+	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tl"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/ton/dns"
@@ -219,5 +220,12 @@ func TestFlushTONHeaders(t *testing.T) {
 		if rec.Flushed != (contentType != "") || rec.Body.String() != "body" {
 			t.Fatalf("content type %q, flushed=%v body=%q", contentType, rec.Flushed, rec.Body.String())
 		}
+	}
+}
+
+func TestDirectStartupDNSFailure(t *testing.T) {
+	err := RunProxyWithConfig(context.Background(), "127.0.0.1:0", nil, nil, true, "test", &liteclient.GlobalConfig{}, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "failed to init TON DNS resolver") {
+		t.Fatalf("unexpected startup result: %v", err)
 	}
 }
