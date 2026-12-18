@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -13,7 +14,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 )
 
 var GitCommit = "dev"
@@ -66,16 +66,6 @@ func main() {
 		cfg.TunnelConfig.PaymentsEnabled = false
 	}
 
-	tunnelEnabled := cfg.TunnelConfig.TunnelSectionsNum >= 2
-	closerCtx, stop := context.WithCancel(context.Background())
-
-	var tunnelCtx context.Context
-	if tunnelEnabled {
-		var cancel context.CancelFunc
-		tunnelCtx, cancel = context.WithCancel(context.Background())
-		proxy.OnTunnelStopped = cancel
-	}
-
 	// Build multi-chain resolver config: config file as base, CLI flags override
 	var multiChainCfg *proxy.MultiChainConfig
 	if cfg.Resolver != nil || *ethRPC != "" || *noEth || *solRPC != "" || *noSol {
@@ -113,26 +103,14 @@ func main() {
 		}
 	}
 
-	go func() {
-		err = proxy.RunProxy(closerCtx, *addr, cfg.ADNLKey, nil, "CLI "+GitCommit, *blockHttp, *networkConfigPath, cfg.TunnelConfig, customTinNetCfg, multiChainCfg)
-		if err != nil {
-			log.Fatal().Err(err).Msg("proxy failed")
-		}
-	}()
-
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	<-c
-	stop()
-
-	log.Info().Msg("Received interrupt signal, shutting down...")
-	if tunnelEnabled {
-		log.Info().Msg("Waiting for tunnel to stop...")
-		select {
-		case <-tunnelCtx.Done():
-		case <-time.After(10 * time.Second):
-			log.Warn().Msg("Tunnel did not stop within timeout")
-		}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err = proxy.RunProxy(ctx, *addr, cfg.ADNLKey, nil, "CLI "+GitCommit, *blockHttp, *networkConfigPath, cfg.TunnelConfig, customTinNetCfg, multiChainCfg)
+	if err != nil && ctx.Err() == nil {
+		log.Fatal().Err(err).Msg("proxy failed")
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn().Err(err).Msg("Proxy stopped with an error")
 	}
 	log.Info().Msg("Shutdown complete")
 }

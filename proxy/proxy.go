@@ -84,6 +84,7 @@ func delHopHeaders(header http.Header) {
 }
 
 type proxy struct {
+	connects      connectSessions
 	version       string
 	blockHttp     bool
 	multiResolver *resolver.MultiResolver
@@ -241,9 +242,10 @@ type MultiChainConfig struct {
 
 func RunProxy(closerCtx context.Context, addr string, adnlKey ed25519.PrivateKey, res chan<- State, versionAndDevice string, blockHttp bool, netConfigPath string, tunCfg *tunnelConfig.ClientConfig, customTunNetCfg *liteclient.GlobalConfig, multiChainCfg *MultiChainConfig) error {
 	if res != nil {
-		res <- State{
-			Type:  "loading",
-			State: "Fetching network config...",
+		select {
+		case res <- State{Type: "loading", State: "Fetching network config..."}:
+		case <-closerCtx.Done():
+			return closerCtx.Err()
 		}
 	}
 
@@ -257,8 +259,11 @@ func RunProxy(closerCtx context.Context, addr string, adnlKey ed25519.PrivateKey
 		}
 	} else {
 		log.Info().Msg("Fetching TON network config...")
-		lsCfg, err = liteclient.GetConfigFromUrl(context.Background(), "https://ton-blockchain.github.io/global.config.json")
+		lsCfg, err = liteclient.GetConfigFromUrl(closerCtx, "https://ton-blockchain.github.io/global.config.json")
 		if err != nil {
+			if closerCtx.Err() != nil {
+				return closerCtx.Err()
+			}
 			log.Error().Err(err).Msg("Failed to download ton config; taking it from static cache")
 			lsCfg = &liteclient.GlobalConfig{}
 			if err = json.NewDecoder(bytes.NewBufferString(config.FallbackNetworkConfig)).Decode(lsCfg); err != nil {
@@ -283,7 +288,10 @@ var OnTunnelStopped = func() {}
 func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.PrivateKey, res chan<- State, blockHttp bool, versionAndDevice string, lsCfg *liteclient.GlobalConfig, tunCfg *tunnelConfig.ClientConfig, customTunNetCfg *liteclient.GlobalConfig, multiChainCfg *MultiChainConfig) error {
 	report := func(s State) {
 		if res != nil {
-			res <- s
+			select {
+			case res <- s:
+			case <-closerCtx.Done():
+			}
 		}
 	}
 
@@ -374,7 +382,7 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		// If pool is empty, discover tunnel relays from DHT
 		if len(tunNodesCfg.NodesPool) == 0 {
 			log.Info().Msg("Discovering tunnel relay nodes from DHT...")
-			discovered := discoverTunnelNodes(lsCfg)
+			discovered := discoverTunnelNodes(ctx, lsCfg)
 			if len(discovered) == 0 {
 				return fmt.Errorf("no tunnel relay nodes found via DHT")
 			}
@@ -399,15 +407,29 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		tunnel.AskReroute = OnAskReroute
 		tunnel.Acceptor = OnAskAccept
 		events := make(chan any, 1)
-		go tunnel.RunTunnel(ctx, tunCfg, &tunNodesCfg, customTunNetCfg, log.Logger, events)
+		// Cancel discovery immediately, but keep an established tunnel alive
+		// until the HTTP server has finished draining outstanding responses.
+		tunCtx, stopTunnel := context.WithCancel(context.WithoutCancel(ctx))
+		stopped := make(chan struct{})
+		defer func() {
+			stopTunnel()
+			select {
+			case <-stopped:
+			case <-time.After(10 * time.Second):
+				log.Warn().Msg("Tunnel did not stop within timeout")
+			}
+		}()
+		go tunnel.RunTunnel(tunCtx, tunCfg, &tunNodesCfg, customTunNetCfg, log.Logger, events)
 
-		initUpd := make(chan any, 1)
+		initUpd := make(chan any)
 		inited := false
 		go func() {
 			atm := &tunnel.AtomicSwitchableRegularTunnel{}
 			for event := range events {
 				switch e := event.(type) {
 				case tunnel.StoppedEvent:
+					close(stopped)
+					closer()
 					OnTunnelStopped()
 					return
 				case tunnel.MsgEvent:
@@ -418,6 +440,9 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 						})
 					}
 				case tunnel.UpdatedEvent:
+					if ctx.Err() != nil {
+						continue
+					}
 					log.Info().Msg("tunnel updated")
 
 					e.Tunnel.SetOutAddressChangedHandler(func(addr *net.UDPAddr) {
@@ -453,7 +478,10 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 
 						select {
 						case initUpd <- e:
-						default:
+						case <-ctx.Done():
+							_ = gate.Close()
+							manager.Close()
+							_ = framed.Close()
 						}
 					} else {
 						gate.SetAddressList([]adnlAddress.Address{
@@ -472,15 +500,23 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 					})
 					log.Err(e.Err).Msg("tunnel configuration error, will retry...")
 				case error:
-					select {
-					case initUpd <- e:
-					default:
+					if !inited {
+						select {
+						case initUpd <- e:
+						case <-ctx.Done():
+						}
 					}
 				}
 			}
 		}()
 
-		switch x := (<-initUpd).(type) {
+		var initial any
+		select {
+		case initial = <-initUpd:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		switch x := initial.(type) {
 		case tunnel.UpdatedEvent:
 			log.Info().
 				Str("ip", x.ExtIP.String()).
@@ -606,8 +642,6 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	}
 	defer t.Stop()
 
-	log.Info().Str("address", addr).Msg("Starting proxy server")
-
 	server := http.Server{
 		Addr:              addr,
 		Handler:           &proxy{blockHttp: blockHttp, version: versionAndDevice, multiResolver: multiRes},
@@ -616,53 +650,55 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		IdleTimeout:       60 * time.Second,
 	}
 
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		server.Shutdown(shutCtx)
-	}()
-
-	var failed atomic.Bool
-	go func() {
-		// wait for server start
-		time.Sleep(1 * time.Second)
-		if failed.Load() {
-			return
-		}
-
-		report(State{
-			Type:  "ready",
-			State: "Ready",
-		})
-	}()
-
-	err = server.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
-		err = nil
+	listener, err := net.Listen("tcp", addr)
+	if err == nil {
+		log.Info().Str("address", listener.Addr().String()).Msg("Starting proxy server")
+		report(State{Type: "ready", State: "Ready"})
+		return serveHTTP(ctx, &server, listener)
 	}
-
-	if err != nil {
-		failed.Store(true)
-		if strings.Contains(err.Error(), "address already in use") {
-			err = fmt.Errorf("cannot start server, port %s is already in use by another application", addr)
-		}
-
-		log.Error().Err(err).Msg("Failed to init proxy server")
-
-		text := "Failed, check logs"
-		if strings.Contains(err.Error(), "address already in use") {
-			text = "Port is already in use"
-		}
-
-		report(State{
-			Type:    "error",
-			State:   text,
-			Stopped: true,
-		})
+	text := "Failed, check logs"
+	if strings.Contains(err.Error(), "address already in use") {
+		text = "Port is already in use"
+		err = fmt.Errorf("cannot start server, port %s is already in use by another application", addr)
 	}
+	log.Error().Err(err).Msg("Failed to init proxy server")
 
+	report(State{
+		Type:    "error",
+		State:   text,
+		Stopped: true,
+	})
 	return err
+}
+
+// Serve returns as soon as Shutdown closes the listener. Keep the transports
+// alive until Shutdown has also waited for the active handlers.
+func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener) error {
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := server.Shutdown(shutdown)
+		if err != nil {
+			_ = server.Close()
+		}
+		// net/http stops tracking CONNECT after Hijack. Share the original
+		// deadline so HTTP and CONNECT cannot each spend five seconds.
+		if p, ok := server.Handler.(*proxy); ok {
+			err = errors.Join(err, p.connects.shutdown(shutdown))
+		}
+		if err != nil {
+			return err
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
 }
 
 // FindAddresses routes by the hash of the TL key, not the raw ADNL ID.
@@ -862,7 +898,7 @@ func (r *siteDNS) Resolve(ctx context.Context, host string) (*dns.Domain, error)
 
 // discoverTunnelNodes creates a temporary DHT client, queries for tunnel relay
 // nodes, and returns them as TunnelRouteSection entries ready for adnl-tunnel.
-func discoverTunnelNodes(netCfg *liteclient.GlobalConfig) []tunnelConfig.TunnelRouteSection {
+func discoverTunnelNodes(parent context.Context, netCfg *liteclient.GlobalConfig) []tunnelConfig.TunnelRouteSection {
 	// Create a temporary ADNL gateway + DHT client for discovery
 	_, tmpKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -890,7 +926,7 @@ func discoverTunnelNodes(netCfg *liteclient.GlobalConfig) []tunnelConfig.TunnelR
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
 
 	var allNodes []overlay.Node

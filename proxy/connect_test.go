@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -124,4 +125,69 @@ func TestConnectDirectionalEOF(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sessions connectSessions
+		browser, conn := net.Pipe()
+		origin, tunnel := net.Pipe()
+		defer browser.Close()
+		defer conn.Close()
+		defer origin.Close()
+		defer tunnel.Close()
+		if !sessions.add(conn, tunnel) {
+			t.Fatal("registration failed")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- sessions.shutdown(ctx) }()
+		synctest.Wait()
+		if sessions.add(browser, origin) {
+			t.Fatal("accepted late connection")
+		}
+		// The browser has finished uploading, but the response is still in progress.
+		go func() {
+			defer sessions.remove(conn)
+			defer conn.Close()
+			_, _ = io.Copy(conn, tunnel)
+		}()
+		time.Sleep(350 * time.Millisecond)
+		select {
+		case <-done:
+			t.Fatal("stopped before last bytes")
+		default:
+		}
+		go func() { _, _ = io.WriteString(origin, "last"); origin.Close() }()
+		b, err := io.ReadAll(browser)
+		if err != nil || string(b) != "last" {
+			t.Fatalf("last bytes %q: %v", b, err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestConnectShutdownClosesBothEndsAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sessions connectSessions
+		browser, conn := net.Pipe()
+		origin, tunnel := net.Pipe()
+		defer browser.Close()
+		defer origin.Close()
+		sessions.add(conn, tunnel)
+		defer sessions.remove(conn)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := sessions.shutdown(ctx); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		for _, peer := range []net.Conn{browser, origin} {
+			if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("peer still open: %v", err)
+			}
+		}
+	})
 }

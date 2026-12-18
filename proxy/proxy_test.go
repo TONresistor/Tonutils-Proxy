@@ -339,3 +339,51 @@ func TestResponseDeadlineStopsBlockedWrite(t *testing.T) {
 		t.Fatal("writer remained blocked")
 	}
 }
+
+func TestShutdownWaitsForHTTPResponse(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, "last")
+		case <-r.Context().Done():
+		}
+	})}
+	stopped := make(chan struct{})
+	server.RegisterOnShutdown(func() { close(stopped) })
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(ctx, server, listener) }()
+	c := http.Client{Timeout: 4 * time.Second}
+	resp, err := c.Get("http://" + listener.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not start")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("returned before the response finished: %v", err)
+	default:
+	}
+	close(release)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "firstlast" {
+		t.Fatalf("truncated response %q: %v", body, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

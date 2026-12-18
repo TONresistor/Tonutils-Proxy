@@ -9,19 +9,23 @@ import (
 	"github.com/xssnick/tonutils-proxy/cmd/proxy-cli/config"
 	"github.com/xssnick/tonutils-proxy/proxy"
 	"log"
+	"sync"
 )
 
 var GitCommit string
 
 func main() {}
 
-var ActiveProxy context.Context
-var ProxyStopper context.CancelFunc
-
-func init() {
-	ActiveProxy, ProxyStopper = context.WithCancel(context.Background())
-	ProxyStopper() // mark it not started
+type proxyRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
 }
+
+var (
+	runMu  sync.Mutex
+	active *proxyRun
+)
 
 //export StartProxy
 func StartProxy(port C.ushort) *C.char {
@@ -41,24 +45,69 @@ func StartProxyWithConfig(port C.ushort, configTextJSON *C.char) *C.char {
 
 //export StopProxy
 func StopProxy() *C.char {
-	ProxyStopper()
+	runMu.Lock()
+	run := active
+	runMu.Unlock()
+	if run != nil {
+		run.cancel()
+		<-run.done
+	}
 	return C.CString("OK")
 }
 
 func startProxy(port uint16, netCfg *liteclient.GlobalConfig) string {
-	select {
-	case <-ActiveProxy.Done():
-	default:
+	runMu.Lock()
+	if active != nil {
+		runMu.Unlock()
 		return "ALREADY_STARTED"
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &proxyRun{cancel: cancel, done: make(chan struct{})}
+	active = run
+	runMu.Unlock()
 
-	ActiveProxy, ProxyStopper = context.WithCancel(context.Background())
+	states := make(chan proxy.State)
+	ready := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case state := <-states:
+				if state.Type == "ready" {
+					close(ready)
+				}
+			}
+		}
+	}()
+	go func() {
+		run.err = runProxy(ctx, port, netCfg, states)
+		cancel()
+		runMu.Lock()
+		active = nil
+		close(run.done)
+		runMu.Unlock()
+	}()
+	select {
+	case <-ready:
+		if ctx.Err() == nil {
+			return "OK"
+		}
+		<-run.done
+	case <-run.done:
+	}
+	if run.err != nil {
+		return "ERR: " + run.err.Error()
+	}
+	return "ERR: " + context.Canceled.Error()
+}
 
+func runProxy(ctx context.Context, port uint16, netCfg *liteclient.GlobalConfig, states chan<- proxy.State) error {
 	// Load config.json from CWD (same as CLI)
 	cfg, err := config.LoadConfig("./")
 	if err != nil {
 		log.Println("failed to load config:", err.Error())
-		return "ERR: " + err.Error()
+		return err
 	}
 
 	var customTunNetCfg *liteclient.GlobalConfig
@@ -83,43 +132,9 @@ func startProxy(port uint16, netCfg *liteclient.GlobalConfig) string {
 		}
 	}
 
-	var ch = make(chan proxy.State, 1)
-	go func() {
-		if netCfg != nil {
-			err = proxy.RunProxyWithConfig(ActiveProxy, "127.0.0.1:"+fmt.Sprint(port), cfg.ADNLKey, ch, false, "LIB "+GitCommit, netCfg, cfg.TunnelConfig, customTunNetCfg, multiChainCfg)
-		} else {
-			err = proxy.RunProxy(ActiveProxy, "127.0.0.1:"+fmt.Sprint(port), cfg.ADNLKey, ch, "LIB "+GitCommit, false, "", cfg.TunnelConfig, customTunNetCfg, multiChainCfg)
-		}
-		if err != nil {
-			log.Println("failed to start proxy:", err.Error())
-			ch <- proxy.State{Type: "error", State: err.Error(), Stopped: true}
-		}
-	}()
-
-	var res = make(chan string, 1)
-	go func() {
-		for {
-			select {
-			case <-ActiveProxy.Done():
-				return
-			case state := <-ch:
-				if state.Stopped {
-					ProxyStopper()
-					select {
-					case res <- "ERR: " + state.State:
-					default:
-					}
-					return
-				} else if state.Type == "ready" {
-					select {
-					case res <- "OK":
-					default:
-					}
-				}
-				// "loading" states are ignored — keep waiting
-			}
-		}
-	}()
-
-	return <-res
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if netCfg != nil {
+		return proxy.RunProxyWithConfig(ctx, addr, cfg.ADNLKey, states, false, "LIB "+GitCommit, netCfg, cfg.TunnelConfig, customTunNetCfg, multiChainCfg)
+	}
+	return proxy.RunProxy(ctx, addr, cfg.ADNLKey, states, "LIB "+GitCommit, false, "", cfg.TunnelConfig, customTunNetCfg, multiChainCfg)
 }

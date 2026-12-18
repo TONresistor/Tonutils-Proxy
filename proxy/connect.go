@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/xssnick/tonutils-proxy/proxy/transport"
 )
@@ -50,12 +53,70 @@ func (p *proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if !p.connects.add(conn, tunnel) {
+		return
+	}
+	defer p.connects.remove(conn)
 	relayConnect(conn, buffer, tunnel)
 }
 
 type connectStream interface {
 	io.ReadWriteCloser
 	CloseWrite() error
+}
+
+// Register before sending 200. A late hijack cannot enter a drained proxy.
+type connectSessions struct {
+	mu      sync.Mutex
+	active  map[net.Conn]io.Closer
+	drained chan struct{}
+}
+
+func (s *connectSessions) add(conn net.Conn, tunnel io.Closer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.drained != nil {
+		return false
+	}
+	if s.active == nil {
+		s.active = make(map[net.Conn]io.Closer)
+	}
+	s.active[conn] = tunnel
+	return true
+}
+
+func (s *connectSessions) remove(conn net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.active, conn)
+	if s.drained != nil && len(s.active) == 0 {
+		close(s.drained)
+	}
+}
+
+func (s *connectSessions) shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	if s.drained == nil {
+		s.drained = make(chan struct{})
+		if len(s.active) == 0 {
+			close(s.drained)
+		}
+	}
+	drained := s.drained
+	s.mu.Unlock()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		remaining := maps.Clone(s.active)
+		s.mu.Unlock()
+		for conn, tunnel := range remaining {
+			_ = conn.Close()
+			_ = tunnel.Close()
+		}
+		return ctx.Err()
+	}
 }
 
 func relayConnect(conn net.Conn, buffer *bufio.ReadWriter, tunnel connectStream) {
