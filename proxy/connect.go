@@ -19,7 +19,7 @@ func (p *proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	route := host
 	if p.multiResolver != nil && p.multiResolver.Supports(host) {
-		route, err = p.multiResolver.ResolveToADNL(host)
+		route, err = p.multiResolver.ResolveToADNLContext(r.Context(), host)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

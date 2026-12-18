@@ -153,7 +153,7 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if p.multiResolver != nil && p.multiResolver.Supports(host) {
-		newHost, err := p.multiResolver.ResolveToHost(host)
+		newHost, err := p.multiResolver.ResolveToHostContext(req.Context(), host)
 		if err != nil {
 			http.Error(wr, fmt.Sprintf("Failed to resolve %s: %v", host, err), http.StatusBadGateway)
 			return
@@ -308,7 +308,13 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	var connPool *liteclient.ConnectionPool
 	var dnsClient *siteDNS
 	var dnsErr error
-	var multiRes *resolver.MultiResolver
+	if multiChainCfg == nil {
+		multiChainCfg = &MultiChainConfig{}
+	}
+	multiRes := resolver.InitAsync(multiChainCfg.RPCOverrides, multiChainCfg.Disabled, func(err error) {
+		log.Warn().Err(err).Msg("chain resolver init failed")
+	})
+	defer multiRes.Close()
 	dnsCtx, stopDNS := context.WithCancel(ctx)
 	dnsReady := make(chan struct{})
 	startDNS := func() {
@@ -318,21 +324,6 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 			return
 		}
 		go dnsClient.refresh(dnsCtx)
-		// Keep DNS snapshot preparation concurrent with the other resolvers.
-		var warnings []string
-		if multiChainCfg != nil {
-			multiRes, warnings = resolver.InitAll(multiChainCfg.RPCOverrides, multiChainCfg.Disabled)
-		} else {
-			multiRes, warnings = resolver.InitAll(nil, nil)
-		}
-		for _, w := range warnings {
-			log.Warn().Str("warning", w).Msg("chain resolver init failed")
-		}
-		if tlds := multiRes.EnabledTLDs(); len(tlds) > 0 {
-			log.Info().Strs("tlds", tlds).Msg("Multi-chain resolver initialized")
-		} else {
-			log.Warn().Msg("No multi-chain resolvers available, only TON domains will work")
-		}
 	}
 	// Direct ADNL and DHT setup do not depend on the DNS root. Keep
 	// tunnel startup ordered so DNS errors surface before relay discovery.
@@ -344,9 +335,6 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 	defer func() {
 		stopDNS()
 		<-dnsReady
-		if multiRes != nil {
-			multiRes.Close()
-		}
 		if connPool != nil {
 			connPool.Stop()
 		}

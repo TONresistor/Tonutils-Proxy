@@ -1,7 +1,9 @@
 package resolver
 
 import (
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -320,5 +322,39 @@ func TestResolveToHostRejectsInvalidTargets(t *testing.T) {
 				t.Fatal("resolution error was cached")
 			}
 		})
+	}
+}
+
+func TestIndependentChainStartup(t *testing.T) {
+	old := registry
+	defer func() { registry = old }()
+	release := make(chan struct{})
+	registry = []ChainConfig{
+		{TLD: ".eth", NewResolver: func(string) (Resolver, error) { <-release; return &mockResolver{result: testADNLHex}, nil }},
+		{TLD: ".sol", NewResolver: func(string) (Resolver, error) { return &mockResolver{result: testADNLHex}, nil }},
+		{TLD: ".off", NewResolver: func(string) (Resolver, error) { panic("disabled resolver") }},
+		{TLD: ".failed", NewResolver: func(string) (Resolver, error) { return nil, errors.New("unavailable") }},
+	}
+	m := InitAsync(nil, map[string]bool{".off": true}, nil)
+	defer m.Close()
+	if !m.Supports("site.eth") || m.Supports("site.off") || m.Supports("site.ton") {
+		t.Fatal("incorrect pending routes")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := m.ResolveToHostContext(ctx, "site.sol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ResolveToHostContext(ctx, "site.failed"); err == nil || !m.Supports("site.failed") {
+		t.Fatal("failed route must stay reserved")
+	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := m.ResolveToADNLContext(stopped, "site.eth"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+	if _, err := m.ResolveToADNLContext(ctx, "site.eth"); err != nil {
+		t.Fatal(err)
 	}
 }

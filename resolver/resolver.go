@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/hex"
@@ -17,11 +18,11 @@ const (
 )
 
 const (
-	ADNLAddressSize    = 32
-	adnlAddressHexLen  = ADNLAddressSize * 2
+	ADNLAddressSize     = 32
+	adnlAddressHexLen   = ADNLAddressSize * 2
 	adnlSerializePrefix = 0x2d
-	adnlDomainSuffix   = ".adnl"
-	ADNLRecordKey      = "adnl"
+	adnlDomainSuffix    = ".adnl"
+	ADNLRecordKey       = "adnl"
 )
 
 // Resolver resolves a domain name to a 32-byte ADNL address hex string.
@@ -69,18 +70,26 @@ type cacheEntry struct {
 
 const maxCacheEntries = 10000
 
+// Each suffix is reserved before startup returns. Closing ready publishes
+// the resolver or its error without mutating the map during request handling.
+type chainSlot struct {
+	ready    chan struct{}
+	resolver Resolver
+	err      error
+}
+
 // MultiResolver routes resolution to chain-specific resolvers based on TLD.
 type MultiResolver struct {
-	resolvers  map[string]Resolver
-	cacheMu    sync.RWMutex
-	cacheMap   map[string]cacheEntry
-	done       chan struct{}
-	closeOnce  sync.Once
+	resolvers map[string]*chainSlot
+	cacheMu   sync.RWMutex
+	cacheMap  map[string]cacheEntry
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func NewMultiResolver() *MultiResolver {
 	m := &MultiResolver{
-		resolvers: make(map[string]Resolver),
+		resolvers: make(map[string]*chainSlot),
 		cacheMap:  make(map[string]cacheEntry),
 		done:      make(chan struct{}),
 	}
@@ -137,16 +146,37 @@ func (m *MultiResolver) evictIfNeeded() {
 }
 
 func (m *MultiResolver) Register(tld string, r Resolver) {
-	m.resolvers[tld] = r
+	slot := &chainSlot{ready: make(chan struct{}), resolver: r}
+	close(slot.ready)
+	m.resolvers[tld] = slot
+}
+
+func (m *MultiResolver) lookup(ctx context.Context, domain string) (Resolver, error) {
+	for tld, slot := range m.resolvers {
+		if !strings.HasSuffix(domain, tld) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-m.done:
+			return nil, context.Canceled
+		case <-slot.ready:
+			if slot.err != nil {
+				return nil, fmt.Errorf("resolver unavailable for %s", tld)
+			}
+			return slot.resolver, nil
+		}
+	}
+	return nil, fmt.Errorf("no resolver for domain: %s", domain)
 }
 
 func (m *MultiResolver) Resolve(domain string) (string, error) {
-	for tld, r := range m.resolvers {
-		if strings.HasSuffix(domain, tld) {
-			return r.Resolve(domain)
-		}
+	r, err := m.lookup(context.Background(), domain)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("no resolver for domain: %s", domain)
+	return r.Resolve(domain)
 }
 
 func (m *MultiResolver) Supports(domain string) bool {
@@ -169,59 +199,60 @@ func (m *MultiResolver) EnabledTLDs() []string {
 func (m *MultiResolver) Close() {
 	m.closeOnce.Do(func() {
 		close(m.done)
-		for _, r := range m.resolvers {
-			r.Close()
+		for _, slot := range m.resolvers {
+			select {
+			case <-slot.ready:
+				if slot.resolver != nil {
+					slot.resolver.Close()
+				}
+			default:
+				// A slow RPC must not block proxy shutdown.
+				go func() {
+					<-slot.ready
+					if slot.resolver != nil {
+						slot.resolver.Close()
+					}
+				}()
+			}
 		}
 	})
 }
 
-// InitAll initializes all registered chain resolvers in parallel.
-func InitAll(rpcOverrides map[string]string, disabled map[string]bool) (*MultiResolver, []string) {
+func InitAsync(rpcOverrides map[string]string, disabled map[string]bool, warn func(error)) *MultiResolver {
 	multi := NewMultiResolver()
-
-	if rpcOverrides == nil {
-		rpcOverrides = make(map[string]string)
-	}
-	if disabled == nil {
-		disabled = make(map[string]bool)
-	}
-
-	type result struct {
-		tld     string
-		r       Resolver
-		warning string
-	}
-
-	var active []ChainConfig
 	for _, cfg := range registry {
-		if !disabled[cfg.TLD] {
-			active = append(active, cfg)
-		}
-	}
-
-	results := make(chan result, len(active))
-	for _, cfg := range active {
-		go func(c ChainConfig) {
-			rpc := rpcOverrides[c.TLD]
-			r, err := c.NewResolver(rpc)
-			if err != nil {
-				results <- result{tld: c.TLD, warning: fmt.Sprintf("%s (%s): %v", c.Name, c.TLD, err)}
-				return
-			}
-			results <- result{tld: c.TLD, r: r}
-		}(cfg)
-	}
-
-	var warnings []string
-	for range active {
-		res := <-results
-		if res.warning != "" {
-			warnings = append(warnings, res.warning)
+		if disabled[cfg.TLD] {
 			continue
 		}
-		multi.Register(res.tld, res.r)
+		slot := &chainSlot{ready: make(chan struct{})}
+		multi.resolvers[cfg.TLD] = slot
+		rpc := rpcOverrides[cfg.TLD]
+		go func() {
+			defer close(slot.ready)
+			r, err := cfg.NewResolver(rpc)
+			if err != nil {
+				slot.err = fmt.Errorf("%s (%s): %w", cfg.Name, cfg.TLD, err)
+				if warn != nil {
+					warn(slot.err)
+				}
+				return
+			}
+			slot.resolver = r
+		}()
 	}
+	return multi
+}
 
+func InitAll(rpcOverrides map[string]string, disabled map[string]bool) (*MultiResolver, []string) {
+	multi := InitAsync(rpcOverrides, disabled, nil)
+	var warnings []string
+	for tld, slot := range multi.resolvers {
+		<-slot.ready
+		if slot.err != nil {
+			warnings = append(warnings, slot.err.Error())
+			delete(multi.resolvers, tld)
+		}
+	}
 	return multi, warnings
 }
 
@@ -237,36 +268,38 @@ func SerializeADNLAddress(addr []byte) (string, error) {
 	return strings.ToLower(base32.StdEncoding.EncodeToString(append(a, crcBytes...))[1:]), nil
 }
 
-func (m *MultiResolver) resolveSite(domain string) (SiteTarget, error) {
-	for tld, r := range m.resolvers {
-		if !strings.HasSuffix(domain, tld) {
-			continue
-		}
-		if sr, ok := r.(siteResolver); ok {
-			return sr.ResolveSite(domain)
-		}
-		rawHex, err := r.Resolve(domain)
-		if err != nil {
-			return SiteTarget{}, err
-		}
-		rawHex = strings.TrimPrefix(strings.TrimPrefix(rawHex, "0x"), "0X")
-		id, err := hex.DecodeString(rawHex)
-		if err != nil {
-			return SiteTarget{}, fmt.Errorf("invalid ADNL hex for %s: %w", domain, err)
-		}
-		var target SiteTarget
-		if len(id) != len(target.ID) {
-			return SiteTarget{}, fmt.Errorf("invalid ADNL address for %s: expected %d bytes, got %d", domain, len(target.ID), len(id))
-		}
-		target.Codec = MulticodecADNL
-		copy(target.ID[:], id)
-		return target, nil
+func (m *MultiResolver) resolveSite(ctx context.Context, domain string) (SiteTarget, error) {
+	r, err := m.lookup(ctx, domain)
+	if err != nil {
+		return SiteTarget{}, err
 	}
-	return SiteTarget{}, fmt.Errorf("no resolver for domain: %s", domain)
+	if sr, ok := r.(siteResolver); ok {
+		return sr.ResolveSite(domain)
+	}
+	rawHex, err := r.Resolve(domain)
+	if err != nil {
+		return SiteTarget{}, err
+	}
+	rawHex = strings.TrimPrefix(strings.TrimPrefix(rawHex, "0x"), "0X")
+	id, err := hex.DecodeString(rawHex)
+	if err != nil {
+		return SiteTarget{}, fmt.Errorf("invalid ADNL hex for %s: %w", domain, err)
+	}
+	var target SiteTarget
+	if len(id) != len(target.ID) {
+		return SiteTarget{}, fmt.Errorf("invalid ADNL address for %s: expected %d bytes, got %d", domain, len(target.ID), len(id))
+	}
+	target.Codec = MulticodecADNL
+	copy(target.ID[:], id)
+	return target, nil
 }
 
 // ResolveToHost resolves a multi-chain domain to a routable .adnl or .bag hostname.
 func (m *MultiResolver) ResolveToHost(domain string) (string, error) {
+	return m.ResolveToHostContext(context.Background(), domain)
+}
+
+func (m *MultiResolver) ResolveToHostContext(ctx context.Context, domain string) (string, error) {
 	m.cacheMu.RLock()
 	entry, ok := m.cacheMap[domain]
 	m.cacheMu.RUnlock()
@@ -281,7 +314,7 @@ func (m *MultiResolver) ResolveToHost(domain string) (string, error) {
 		m.cacheMu.Unlock()
 	}
 
-	target, err := m.resolveSite(domain)
+	target, err := m.resolveSite(ctx, domain)
 	if err != nil {
 		return "", err
 	}
@@ -313,7 +346,11 @@ func (m *MultiResolver) ResolveToHost(domain string) (string, error) {
 
 // ResolveToADNL resolves a multi-chain domain to a routable ".adnl" hostname.
 func (m *MultiResolver) ResolveToADNL(domain string) (string, error) {
-	host, err := m.ResolveToHost(domain)
+	return m.ResolveToADNLContext(context.Background(), domain)
+}
+
+func (m *MultiResolver) ResolveToADNLContext(ctx context.Context, domain string) (string, error) {
+	host, err := m.ResolveToHostContext(ctx, domain)
 	if err != nil {
 		return "", err
 	}
