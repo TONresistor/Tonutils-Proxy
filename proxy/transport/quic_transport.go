@@ -8,7 +8,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/quic"
-	"github.com/xssnick/tonutils-go/adnl/rldp"
 	"github.com/xssnick/tonutils-go/tl"
 	"io"
 	"sync"
@@ -25,7 +24,6 @@ const _QUICUploadLimit = 32
 
 type quicConnection struct {
 	*quicClient
-	peer      *quic.Peer
 	failed    atomic.Bool
 	transport *Transport
 	owner     *quicOwner
@@ -35,7 +33,7 @@ type quicConnection struct {
 }
 
 func (t *Transport) newQUICConnection(adapter *quicClient, owner *quicOwner) *quicConnection {
-	client := &quicConnection{quicClient: adapter, peer: adapter.peer, transport: t, owner: owner, uploads: make(chan struct{}, _QUICUploadLimit)}
+	client := &quicConnection{quicClient: adapter, transport: t, owner: owner, uploads: make(chan struct{}, _QUICUploadLimit)}
 	client.lastUsed.Store(time.Now().UnixNano())
 	// Keep the adapter's peer callback, including a disconnect already delivered.
 	adapter.SetOnDisconnect(client.markFailed)
@@ -72,7 +70,6 @@ func (c *quicConnection) markFailed() {
 // goroutines retain their own references, so an early response cannot hide an
 // upload still in progress from the idle cleaner.
 type quicRequest struct {
-	RLDP
 	client     *quicConnection
 	site       *siteInfo
 	resumePeer *rldpInfo
@@ -82,15 +79,13 @@ type quicRequest struct {
 func (c *quicConnection) beginRequest(site *siteInfo) *quicRequest {
 	c.inFlight.Add(1)
 	atomic.AddInt64(&site.quicInFlight, 1)
-	r := &quicRequest{RLDP: c, client: c, site: site}
+	r := &quicRequest{client: c, site: site}
 	r.refs.Store(1)
 	r.touch()
 	return r
 }
 func (r *quicRequest) touch() {
-	now := time.Now().UnixNano()
-	atomic.StoreInt64(&r.site.QUICLastUsed, now)
-	r.client.lastUsed.Store(now)
+	r.client.lastUsed.Store(time.Now().UnixNano())
 }
 
 func (r *quicRequest) retain() { r.refs.Add(1) }
@@ -165,7 +160,7 @@ func (t *Transport) quicMode(peer int64) int64 {
 }
 
 // Called under info.mx, after this request has selected its transport.
-func (t *Transport) startQUICWorker(site *siteInfo, info *rldpInfo) {
+func (t *Transport) startQUICWorker(info *rldpInfo) {
 	if (t.quicGate == nil && t.envelopeGate == nil) || t.quicDisabled.Load() || info.inProgress || info.quicAddr == "" ||
 		(info.capabilitiesReceived && t.quicMode(info.capabilities) == 0) {
 		return
@@ -183,7 +178,7 @@ func (t *Transport) startQUICWorker(site *siteInfo, info *rldpInfo) {
 	info.inProgress = true
 	info.quicGeneration++
 	generation := info.quicGeneration
-	go func() { defer cancel(); t.watchQUIC(ctx, site, info, generation, wake) }()
+	go func() { defer cancel(); t.watchQUIC(ctx, info, generation, wake) }()
 }
 
 func (r *rldpInfo) stopQUICWorker() {
@@ -218,7 +213,7 @@ func waitQUIC(ctx context.Context, wake <-chan struct{}, delay time.Duration) bo
 	}
 }
 
-func (t *Transport) watchQUIC(ctx context.Context, site *siteInfo, info *rldpInfo, generation uint64, wake chan struct{}) {
+func (t *Transport) watchQUIC(ctx context.Context, info *rldpInfo, generation uint64, wake chan struct{}) {
 	current := func() bool { return info.quicGeneration == generation && ctx.Err() == nil && !t.quicDisabled.Load() }
 	defer func() {
 		info.mx.Lock()
@@ -352,8 +347,7 @@ func (t *Transport) initQUICPeer(peer *quic.Peer, framed bool) error {
 
 	// The SDK runs this callback before publishing the peer and defers any
 	// concurrent disconnect notification until our handlers are installed.
-	adapter := newQUICClient(peer, 30*time.Second)
-	adapter.setOnQueryContext(t.dispatchQUICQuery(adapter))
+	adapter := newQUICClient(peer)
 	client := t.newQUICConnection(adapter, owner)
 	t.quicMx.Lock()
 	if t.quicPeers[string(key)] != owner || owner.busy == nil || owner.client != nil {
@@ -473,14 +467,12 @@ func (t *Transport) closeUnusedQUIC(client *quicConnection) {
 	t.quicMx.Unlock()
 }
 
-func (c *quicClient) GetADNL() rldp.ADNL { return nil }
-
 // Selection never waits for capability negotiation or a QUIC handshake.
-func (t *Transport) selectHTTPClient(site *siteInfo, info *rldpInfo, fallback RLDP, upload bool) (RLDP, *quicRequest) {
+func (t *Transport) selectHTTPClient(site *siteInfo, info *rldpInfo, fallback RLDP, upload bool) (httpPeer, *quicRequest) {
 	info.mx.Lock()
 	defer info.mx.Unlock()
 	var flight *quicRequest
-	var client RLDP = fallback
+	var client httpPeer = fallback
 	if !t.quicDisabled.Load() && info.quicClient != nil && !info.quicClient.failed.Load() &&
 		(!upload || info.capabilities&CapabilityPushUpload != 0) {
 		flight = info.quicClient.beginRequest(site)
@@ -489,7 +481,7 @@ func (t *Transport) selectHTTPClient(site *siteInfo, info *rldpInfo, fallback RL
 		}
 		client = flight
 	}
-	t.startQUICWorker(site, info)
+	t.startQUICWorker(info)
 	return client, flight
 }
 
@@ -524,7 +516,7 @@ func (t *Transport) cleanIdleQUIC(now time.Time) {
 
 // Ask for the same fragment over the authenticated ADNL peer if QUIC stalls.
 // Keep the original read alive: a slow origin can still answer on either path.
-func (r *quicRequest) readResponsePart(ctx context.Context, req GetNextPayloadPart, max uint64) (PayloadPart, RLDP, error) {
+func (r *quicRequest) readResponsePart(ctx context.Context, req GetNextPayloadPart, max uint64) (PayloadPart, httpPeer, error) {
 	type result struct {
 		part PayloadPart
 		peer RLDP

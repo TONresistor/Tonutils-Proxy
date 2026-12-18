@@ -3,7 +3,6 @@ package transport
 import (
 	"io"
 	"sync"
-	"time"
 )
 
 type payloadStream struct {
@@ -11,7 +10,6 @@ type payloadStream struct {
 	nextSeqno  int32
 	Tunnel     bool
 	Data       io.ReadCloser
-	ValidTill  time.Time
 	onFinish   func(error)
 	queries    *tunnelQueryQueue
 
@@ -51,14 +49,11 @@ func (d *dataStreamer) Read(p []byte) (n int, err error) {
 				return n, nil
 			}
 			select {
-			case d.buf = <-d.parts:
-				if d.buf == nil {
-					if d.finished {
-						return n, io.EOF
-					}
-					// flush
-					return n, nil
+			case part, ok := <-d.parts:
+				if !ok {
+					return n, io.EOF
 				}
+				d.buf = part
 			case <-d.closer:
 				return n, io.ErrUnexpectedEOF
 			}
@@ -85,17 +80,6 @@ func (d *dataStreamer) Close() error {
 	}
 
 	return nil
-}
-
-// FlushReader - forces Read to return current state
-func (d *dataStreamer) FlushReader() {
-	d.writerLock.Lock()
-	defer d.writerLock.Unlock()
-
-	select {
-	case d.parts <- nil:
-	case <-d.closer:
-	}
 }
 
 func (d *dataStreamer) Write(data []byte) (int, error) {

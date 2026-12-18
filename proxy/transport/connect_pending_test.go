@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -97,59 +96,25 @@ func TestQUICConnectCloseCompletesActiveStreams(t *testing.T) {
 }
 
 func TestTunnelQueueCloseAndAdmission(t *testing.T) {
-	// Closing also rejects a dispatcher that retained the stream before removal.
-	queue := newTunnelQueryQueue()
-	queue.close(context.Canceled)
-	if err := queue.enqueue(&tunnelQuery{}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("late admission: %v", err)
-	}
 	for range 200 {
 		queue := newTunnelQueryQueue()
-		var failed atomic.Int32
-		query := &tunnelQuery{fail: func(err error) {
-			if !errors.Is(err, context.Canceled) {
-				t.Errorf("unexpected completion error: %v", err)
-			}
-			queue.mx.Lock()
-			failed.Add(1)
-			queue.mx.Unlock()
-		}}
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
 		var admitted error
-		go func() { defer wg.Done(); <-start; admitted = queue.enqueue(query) }()
-		go func() { defer wg.Done(); <-start; queue.close(context.Canceled) }()
+		go func() { defer wg.Done(); <-start; admitted = queue.enqueue(&tunnelQuery{}) }()
+		go func() { defer wg.Done(); <-start; queue.close() }()
 		close(start)
 		wg.Wait()
-		if admitted == nil && failed.Load() != 1 {
-			t.Fatalf("accepted query not completed: %d", failed.Load())
+		if admitted != nil && !errors.Is(admitted, context.Canceled) {
+			t.Fatal(admitted)
 		}
-		if admitted != nil && failed.Load() != 0 {
-			t.Fatalf("rejected query completed twice: %d", failed.Load())
+		if len(queue.ready) != 0 {
+			t.Fatal("closed queue retained a pending pull")
 		}
-		if admitted == nil {
-			queue.complete(query, context.Canceled)
-			queue.close(context.Canceled)
-			if failed.Load() != 1 {
-				t.Fatalf("query completed more than once: %d", failed.Load())
-			}
+		if err := queue.enqueue(&tunnelQuery{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("late admission: %v", err)
 		}
-	}
-}
-
-func TestTunnelQueueAcknowledgedQueryIsNotFailedOnClose(t *testing.T) {
-	queue := newTunnelQueryQueue()
-	var failed atomic.Int32
-	query := &tunnelQuery{fail: func(error) { failed.Add(1) }}
-	if err := queue.enqueue(query); err != nil {
-		t.Fatal(err)
-	}
-	active := <-queue.ready
-	queue.complete(active, nil)
-	queue.close(context.Canceled)
-	if failed.Load() != 0 {
-		t.Fatal("acknowledged query was failed on closure")
 	}
 }
 
@@ -159,8 +124,8 @@ func TestQUICConnectCancellationDuringConstructionKeepsReferencesBalanced(t *tes
 			synctest.Test(t, func(t *testing.T) {
 				tr := NewTransport(nil, nil, nil, nil, nil, nil)
 				defer tr.Stop()
-				adapter := &quicClient{pending: make(map[string]chan quicResult), done: make(chan struct{})}
-				connection := &quicConnection{quicClient: adapter, peer: new(quic.Peer), transport: tr, owner: &quicOwner{key: "construction"}}
+				adapter := &quicClient{peer: new(quic.Peer)}
+				connection := &quicConnection{quicClient: adapter, transport: tr, owner: &quicOwner{key: "construction"}}
 				info := &rldpInfo{ActiveClient: &lifecycleTestRLDP{}, quicClient: connection, capabilities: CapabilityPushUpload, LastUsed: time.Now().Unix()}
 				site := &siteInfo{Actor: info, LastSuccess: time.Now().Unix()}
 				tr.activeSites["example.ton"] = site
@@ -191,8 +156,8 @@ func TestQUICConnectCancellationDuringConstructionKeepsReferencesBalanced(t *tes
 				if connection.inFlight.Load() != 0 || site.quicInFlight != 0 || site.inFlight != 0 {
 					t.Fatalf("unbalanced references: peer=%d siteQUIC=%d site=%d", connection.inFlight.Load(), site.quicInFlight, site.inFlight)
 				}
-				if len(tr.activeRequests) != 0 || len(adapter.pending) != 0 {
-					t.Fatal("cancelled construction retained an upload or pending query")
+				if len(tr.activeRequests) != 0 {
+					t.Fatal("cancelled construction retained an upload")
 				}
 			})
 		})

@@ -70,6 +70,11 @@ type Resolver interface {
 	Resolve(ctx context.Context, domain string) (*dns.Domain, error)
 }
 
+// Both transports issue queries. Only RLDP accepts reverse-initiated body pulls.
+type httpPeer interface {
+	DoQuery(ctx context.Context, maxAnswerSize uint64, query, result tl.Serializable) error
+}
+
 type RLDP interface {
 	Close()
 	DoQuery(ctx context.Context, maxAnswerSize uint64, query, result tl.Serializable) error
@@ -173,7 +178,6 @@ type siteInfo struct {
 	LastUsed     int64
 	LastSuccess  int64
 	inFlight     int64
-	QUICLastUsed int64
 	quicInFlight int64
 	mx           sync.RWMutex
 }
@@ -816,27 +820,6 @@ func (t *Transport) getOrCreateStorageBag(ctx context.Context, id []byte, host s
 	}
 }
 
-func (t *Transport) dispatchQUICQuery(r RLDP) func(context.Context, []byte, *rldp.Query) error {
-	handle := t.dispatchRLDPQuery(r)
-	return func(ctx context.Context, transferID []byte, query *rldp.Query) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if req, ok := query.Data.(GetNextPayloadPart); ok {
-			t.mx.RLock()
-			stream := t.activeRequests[hex.EncodeToString(req.ID)]
-			t.mx.RUnlock()
-			if stream != nil && !stream.Tunnel {
-				// A canceled body pull must release its stream slot even if the
-				// upload reader is waiting for more data. Only this upload ends.
-				stop := context.AfterFunc(ctx, func() { _ = stream.Data.Close() })
-				defer stop()
-			}
-		}
-		return handle(transferID, query)
-	}
-}
-
 func (t *Transport) dispatchRLDPQuery(r RLDP) func([]byte, *rldp.Query) error {
 	handle := t.getRLDPQueryHandler(r)
 	return func(transferID []byte, query *rldp.Query) error {
@@ -855,9 +838,6 @@ func (t *Transport) dispatchRLDPQuery(r RLDP) func([]byte, *rldp.Query) error {
 		req.ID = append([]byte(nil), req.ID...)
 		owned.Data = req
 		pending := &tunnelQuery{transferID: append([]byte(nil), transferID...), query: owned}
-		if adapter, ok := r.(interface{ failQuery([]byte, error) }); ok {
-			pending.fail = func(err error) { adapter.failQuery(owned.ID, err) }
-		}
 		return stream.queries.enqueue(pending)
 	}
 }
@@ -1422,7 +1402,7 @@ func (b *payloadResponseBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) (*http.Response, error) {
+func (t *Transport) doRldpHttp(client httpPeer, host string, request *http.Request) (*http.Response, error) {
 	qid := make([]byte, 32)
 	_, err := rand.Read(qid)
 	if err != nil {
@@ -1481,7 +1461,7 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 		}()
 	} else if requestHasBody(request) {
 		payload := newRequestPayload(request.Body)
-		stream := &payloadStream{Data: payload.stream, ValidTill: time.Now().Add(15 * time.Second)}
+		stream := &payloadStream{Data: payload.stream}
 		requestID := hex.EncodeToString(qid)
 		t.mx.Lock()
 		t.activeRequests[requestID] = stream
@@ -1575,7 +1555,7 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 	return httpResp, nil
 }
 
-func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
+func fetchRLDPPayload(ctx context.Context, client httpPeer, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
 	chunkSize := int32(_ChunkSize * 100)
 	maxAnswerSize := uint64(_RLDPMaxAnswerSize * 1000)
 	flight, quic := client.(*quicRequest)

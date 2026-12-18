@@ -23,7 +23,7 @@ func TestQUICDisconnectDuringOwnerAttachmentKeepsRLDP(t *testing.T) {
 		t.Run(fmt.Sprintf("disconnected before attachment=%v", before), func(t *testing.T) {
 			transport := &Transport{}
 			owner := &quicOwner{users: make(map[*quicReference]chan struct{})}
-			adapter := newQUICClient(new(quic.Peer), 30*time.Second)
+			adapter := newQUICClient(new(quic.Peer))
 			defer adapter.disconnect()
 			if before {
 				// The SDK has already delivered its one disconnect callback.

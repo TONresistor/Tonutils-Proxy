@@ -20,27 +20,18 @@ import (
 type tunnelQuery struct {
 	transferID []byte
 	query      rldp.Query
-	fail       func(error)
-	failOnce   sync.Once
-}
-
-func (q *tunnelQuery) failWith(err error) {
-	if q.fail != nil {
-		q.failOnce.Do(func() { q.fail(err) })
-	}
 }
 
 // Admission and closure share a lock so a dispatcher holding an old stream
 // reference cannot enqueue after its CONNECT worker has exited.
 type tunnelQueryQueue struct {
-	mx      sync.Mutex
-	ready   chan *tunnelQuery
-	pending map[*tunnelQuery]struct{}
-	closed  bool
+	mx     sync.Mutex
+	ready  chan *tunnelQuery
+	closed bool
 }
 
 func newTunnelQueryQueue() *tunnelQueryQueue {
-	return &tunnelQueryQueue{ready: make(chan *tunnelQuery, 1), pending: make(map[*tunnelQuery]struct{})}
+	return &tunnelQueryQueue{ready: make(chan *tunnelQuery, 1)}
 }
 
 func (q *tunnelQueryQueue) enqueue(query *tunnelQuery) error {
@@ -51,44 +42,19 @@ func (q *tunnelQueryQueue) enqueue(query *tunnelQuery) error {
 	}
 	select {
 	case q.ready <- query:
-		q.pending[query] = struct{}{}
 		return nil
 	default:
 		return fmt.Errorf("CONNECT upload query already pending")
 	}
 }
 
-func (q *tunnelQueryQueue) complete(query *tunnelQuery, err error) {
+func (q *tunnelQueryQueue) close() {
 	q.mx.Lock()
-	delete(q.pending, query)
-	q.mx.Unlock()
-	if err != nil {
-		query.failWith(err)
-	}
-}
-
-func (q *tunnelQueryQueue) close(err error) {
-	if err == nil {
-		err = context.Canceled
-	}
-	q.mx.Lock()
-	if q.closed {
-		q.mx.Unlock()
-		return
-	}
+	defer q.mx.Unlock()
 	q.closed = true
-	pending := make([]*tunnelQuery, 0, len(q.pending))
-	for query := range q.pending {
-		pending = append(pending, query)
-		delete(q.pending, query)
-	}
 	select {
 	case <-q.ready:
 	default:
-	}
-	q.mx.Unlock()
-	for _, query := range pending {
-		query.failWith(err)
 	}
 }
 
@@ -171,7 +137,6 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		return nil, fmt.Errorf("CONNECT requires an ADNL site")
 	}
 	selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, true)
-	prepared.client = selected
 	id := make([]byte, 32)
 	if _, err = rand.Read(id); err != nil {
 		if flight != nil {
@@ -191,12 +156,17 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 	downloadReader, download := io.Pipe()
 	key := hex.EncodeToString(id)
 	tunnel := &Tunnel{reader: downloadReader, writer: upload, ctx: ctx, uploadDone: make(chan struct{})}
-	queries := newTunnelQueryQueue()
+	var queries *tunnelQueryQueue
+	if flight == nil {
+		queries = newTunnelQueryQueue()
+	}
 	stopTransport := context.AfterFunc(t.globalCtx, cancel)
 	closeTunnel := sync.OnceFunc(func() {
 		stopTransport()
 		cancel()
-		queries.close(ctx.Err())
+		if queries != nil {
+			queries.close()
+		}
 		_ = upload.Close()
 		_ = uploadReader.Close()
 		_ = download.CloseWithError(ctx.Err())
@@ -217,26 +187,24 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		t.mx.Lock()
 		t.activeRequests[key] = &payloadStream{Data: tunnelReader{uploadReader}, Tunnel: true, onFinish: func(err error) {
 			if err != nil {
-				queries.close(err)
+				queries.close()
 			}
 			tunnel.finishUpload(err)
 		}, queries: queries}
 		t.mx.Unlock()
 		// An upload read must not block the RLDP receive loop handling downloads.
 		go func() {
-			defer func() { queries.close(ctx.Err()) }()
+			defer queries.close()
 			handle := t.getRLDPQueryHandler(prepared.client)
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case pending := <-queries.ready:
-					if err := ctx.Err(); err != nil {
-						queries.complete(pending, err)
+					if ctx.Err() != nil {
 						return
 					}
 					err := handle(pending.transferID, &pending.query)
-					queries.complete(pending, err)
 					if err != nil {
 						tunnel.finishUpload(err)
 						return
@@ -247,7 +215,7 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 	}
 	context.AfterFunc(ctx, closeTunnel)
 	var response Response
-	err = prepared.client.DoQuery(ctx, _RLDPMaxAnswerSize, wireRequest, &response)
+	err = selected.DoQuery(ctx, _RLDPMaxAnswerSize, wireRequest, &response)
 	if err != nil {
 		closeTunnel()
 		return nil, err
@@ -276,7 +244,7 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		size := int32(_ChunkSize)
 		for seq := int32(0); ; seq++ {
 			var part PayloadPart
-			err := prepared.client.DoQuery(ctx, quicPartLimit(size), GetNextPayloadPart{ID: id, Seqno: seq, MaxChunkSize: size}, &part)
+			err := selected.DoQuery(ctx, quicPartLimit(size), GetNextPayloadPart{ID: id, Seqno: seq, MaxChunkSize: size}, &part)
 			if err != nil {
 				_ = download.CloseWithError(err)
 				closeTunnel()
