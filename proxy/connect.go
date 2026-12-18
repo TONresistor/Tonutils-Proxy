@@ -70,7 +70,9 @@ func relayConnect(conn net.Conn, buffer *bufio.ReadWriter, tunnel connectStream)
 		// The net/http reader behind Hijack cancels the request on socket EOF.
 		// Drain only its buffered bytes, then use the socket for the tunnel.
 		upload := io.MultiReader(io.LimitReader(buffer.Reader, int64(buffer.Reader.Buffered())), conn)
-		if _, err := io.Copy(tunnel, upload); err != nil {
+		// MultiReader.WriteTo otherwise forces a 32 KiB copy loop. A short TCP
+		// read is forwarded immediately, even when the buffer is much larger.
+		if _, err := io.CopyBuffer(tunnel, struct{ io.Reader }{upload}, make([]byte, 128<<10)); err != nil {
 			_ = tunnel.Close()
 			_ = conn.Close()
 		}

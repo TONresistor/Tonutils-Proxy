@@ -68,6 +68,7 @@ type quicFixture struct {
 	quicSocket         net.PacketConn
 	clientQUICSocket   net.PacketConn
 	bodies             sync.Map
+	offsets            sync.Map
 	capQueries         atomic.Int32
 	ignoreCapabilities atomic.Bool
 	streamError        atomic.Bool
@@ -325,8 +326,23 @@ func (f *quicFixture) answer(query any, pull func(GetNextPayloadPart) (PayloadPa
 			return nil, fmt.Errorf("unknown response")
 		}
 		data := body.([]byte)
-		offset := int(req.Seqno) * int(req.MaxChunkSize)
+		// The reverse consumes a stream by sequence and replays the same offset
+		// when RLDP retries a QUIC fragment.
+		type position struct {
+			id  string
+			seq int32
+		}
+		key := position{string(req.ID), req.Seqno}
+		offset := 0
+		if req.Seqno != 0 {
+			v, ok := f.offsets.Load(key)
+			if !ok {
+				return nil, fmt.Errorf("unexpected sequence %d", req.Seqno)
+			}
+			offset = v.(int)
+		}
 		end := min(offset+int(req.MaxChunkSize), len(data))
+		f.offsets.Store(position{key.id, key.seq + 1}, end)
 		return PayloadPart{Data: data[offset:end], IsLast: end == len(data)}, nil
 	default:
 		return nil, fmt.Errorf("unexpected HTTP query %T", query)
@@ -620,7 +636,9 @@ func TestQUICConnectEchoAndHalfClose(t *testing.T) {
 	}
 	c := f.ready(t)
 	peer := <-f.serverPeers
-	parts := make(chan PayloadPart, 1)
+	echo := newDataStreamer()
+	echo.returnPartial = true
+	defer echo.Close()
 	peer.SetQueryHandler(func(ctx context.Context, data []byte) ([]byte, error) {
 		var query any
 		if err := parseQUICAnswer(data, &query); err != nil {
@@ -633,19 +651,23 @@ func TestQUICConnectEchoAndHalfClose(t *testing.T) {
 			}
 			return tl.Serialize(Response{Version: "HTTP/1.1", StatusCode: 200}, true)
 		case PushPayloadPart:
-			select {
-			case parts <- PayloadPart{Data: req.Data, IsLast: req.Last}:
-				return tl.Serialize(UploadAck{Ready: true}, true)
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if len(req.Data) > maxQUICChunk {
+				return nil, fmt.Errorf("oversized upload")
 			}
+			if _, err := echo.Write(req.Data); err != nil {
+				return nil, err
+			}
+			if req.Last {
+				echo.Finish()
+			}
+			return tl.Serialize(UploadAck{Ready: true}, true)
 		case GetNextPayloadPart:
-			select {
-			case part := <-parts:
-				return tl.Serialize(part, true)
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			buf := make([]byte, req.MaxChunkSize)
+			n, err := echo.Read(buf)
+			if err != nil && err != io.EOF {
+				return nil, err
 			}
+			return tl.Serialize(PayloadPart{Data: buf[:n], IsLast: err == io.EOF}, true)
 		}
 		return nil, fmt.Errorf("unexpected query %T", query)
 	})

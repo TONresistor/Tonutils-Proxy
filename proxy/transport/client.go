@@ -1561,7 +1561,9 @@ func (t *Transport) doRldpHttp(client RLDP, host string, request *http.Request) 
 func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
 	chunkSize := int32(_ChunkSize * 100)
 	maxAnswerSize := uint64(_RLDPMaxAnswerSize * 1000)
-	if _, ok := client.(*quicRequest); ok {
+	flight, quic := client.(*quicRequest)
+	adaptive := quic && flight.resumePeer != nil
+	if quic {
 		chunkSize = _ChunkSize
 		maxAnswerSize = _RLDPMaxAnswerSize
 		continuationDelay = 0
@@ -1599,6 +1601,12 @@ func fetchRLDPPayload(ctx context.Context, client RLDP, qid []byte, httpResp *ht
 		if part.IsLast {
 			dr.Finish()
 			return nil
+		}
+		// Legacy peers may derive offsets from seqno * size. Only resumable
+		// streams support varying the next size and replaying the same part.
+		if adaptive {
+			chunkSize = nextQUICChunk(chunkSize, len(part.Data))
+			maxAnswerSize = quicPartLimit(chunkSize)
 		}
 	}
 }

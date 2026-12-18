@@ -145,7 +145,7 @@ func TestPOSTResumesOnlyMissingResponsePart(t *testing.T) {
 	f.ready(t)
 	defer close(f.payloadResume)
 	f.dropLast.Store(true)
-	body := make([]byte, _ChunkSize*2+73)
+	body := make([]byte, 2*maxQUICChunk+73)
 	for i := range body {
 		body[i] = byte(i*17 + i/31)
 	}
@@ -155,5 +155,21 @@ func TestPOSTResumesOnlyMissingResponsePart(t *testing.T) {
 	}
 	if f.dropLast.Load() || f.rldpRequests.Load() != 1 || f.quicRequests.Load() != 1 {
 		t.Fatalf("lost final fragment or HTTP request counts: armed=%t RLDP=%d QUIC=%d", f.dropLast.Load(), f.rldpRequests.Load(), f.quicRequests.Load())
+	}
+}
+
+func TestAdaptiveQUICChunks(t *testing.T) {
+	size := int32(_ChunkSize)
+	for _, tc := range []struct {
+		read int
+		want int32
+	}{
+		{12, 128 << 10}, {128 << 10, 512 << 10}, {512 << 10, 1 << 20},
+		{1 << 20, 1 << 20}, {0, 128 << 10},
+	} {
+		size = nextQUICChunk(size, tc.read)
+		if size != tc.want {
+			t.Fatalf("read %d: next size %d, want %d", tc.read, size, tc.want)
+		}
 	}
 }

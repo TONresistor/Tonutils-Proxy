@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xssnick/tonutils-go/tl"
@@ -82,4 +84,53 @@ func TestQUICPushUploadCancellationReleasesBody(t *testing.T) {
 	if _, err := f.request(http.MethodGet, nil); err != nil || connection.failed.Load() {
 		t.Fatalf("shared peer unusable after canceled upload: %v", err)
 	}
+}
+
+func TestQUICUploadBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body, writer := io.Pipe()
+		defer body.Close()
+		defer writer.Close()
+		b := new(uploadBatch)
+		b.changed = sync.NewCond(&b.mu)
+		defer b.stop()
+		go b.read(body)
+		// The writer stays open. No second read should be required to send.
+		if _, err := writer.Write([]byte("hi")); err != nil {
+			t.Fatal(err)
+		}
+		data, err := b.take(nil)
+		if err != nil || string(data) != "hi" {
+			t.Fatalf("short write: %q, %v", data, err)
+		}
+
+		// Simulate an outstanding ACK while the TCP relay delivers 32 KiB writes.
+		block := bytes.Repeat([]byte{7}, 32<<10)
+		for i := 0; i < maxQUICChunk/len(block); i++ {
+			if _, err := writer.Write(block); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan error, 1)
+		go func() { _, err := writer.Write([]byte("tail")); done <- err }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("reader exceeded one pending fragment")
+		default:
+		}
+		data, err = b.take(data)
+		if err != nil || !bytes.Equal(data, bytes.Repeat(block, maxQUICChunk/len(block))) {
+			t.Fatalf("batch: %d bytes, %v", len(data), err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+		synctest.Wait()
+		data, err = b.take(data)
+		if err != io.EOF || string(data) != "tail" {
+			t.Fatalf("last write: %q, %v", data, err)
+		}
+	})
 }

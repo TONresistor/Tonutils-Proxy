@@ -580,6 +580,88 @@ func (r *quicRequest) readResponsePart(ctx context.Context, req GetNextPayloadPa
 	}
 }
 
+const maxQUICChunk = 1 << 20
+
+// Start small for interactive traffic. Grow on sustained reads and drop
+// back after a short read (including an idle CONNECT response).
+func nextQUICChunk(size int32, n int) int32 {
+	if n >= int(size)/2 {
+		return min(size*4, maxQUICChunk)
+	}
+	if n < int(size)/4 {
+		return _ChunkSize
+	}
+	return size
+}
+
+func quicPartLimit(size int32) uint64 {
+	return uint64(size)*2 + 1024
+}
+
+// Read ahead only while the previous part is awaiting its ACK. A single
+// pending batch absorbs small TCP writes without a timer or a minimum fill.
+type uploadBatch struct {
+	mu      sync.Mutex
+	changed *sync.Cond
+	data    []byte
+	err     error
+	stopped bool
+}
+
+func (b *uploadBatch) read(body io.Reader) {
+	buf := make([]byte, _ChunkSize)
+	for {
+		b.mu.Lock()
+		for len(b.data) == maxQUICChunk && !b.stopped {
+			b.changed.Wait()
+		}
+		if b.stopped {
+			b.mu.Unlock()
+			return
+		}
+		room := maxQUICChunk - len(b.data)
+		b.mu.Unlock()
+		n, err := body.Read(buf[:min(room, len(buf))])
+		b.mu.Lock()
+		if n > 0 {
+			if len(b.data)+n > cap(b.data) {
+				next := make([]byte, len(b.data), min(maxQUICChunk, max(len(b.data)+n, 2*cap(b.data))))
+				copy(next, b.data)
+				b.data = next
+			}
+			b.data = append(b.data, buf[:n]...)
+		}
+		b.err = err
+		b.changed.Signal()
+		b.mu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (b *uploadBatch) stop() {
+	b.mu.Lock()
+	b.stopped = true
+	b.changed.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *uploadBatch) take(reuse []byte) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for len(b.data) == 0 && b.err == nil && !b.stopped {
+		b.changed.Wait()
+	}
+	if b.stopped {
+		return nil, context.Canceled
+	}
+	data := b.data
+	b.data = reuse[:0]
+	b.changed.Signal()
+	return data, b.err
+}
+
 func (r *quicRequest) pushUpload(ctx context.Context, id []byte, body io.Reader, waitReady bool) error {
 	if waitReady {
 		for {
@@ -596,21 +678,24 @@ func (r *quicRequest) pushUpload(ctx context.Context, id []byte, body io.Reader,
 		}
 	}
 
-	buf := make([]byte, _ChunkSize)
+	batch := new(uploadBatch)
+	batch.changed = sync.NewCond(&batch.mu)
+	stop := context.AfterFunc(ctx, batch.stop)
+	defer func() { stop(); batch.stop() }()
+	go batch.read(body)
+	var data []byte
 	for seq := int32(0); ; {
-		n, err := body.Read(buf)
+		var err error
+		data, err = batch.take(data)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		last := errors.Is(err, io.EOF)
 		if err != nil && !last {
 			return err
 		}
-		if n == 0 && !last {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			continue
-		}
 		var ack UploadAck
-		if err := r.DoQuery(ctx, 1024, PushPayloadPart{ID: id, Seqno: seq, Data: buf[:n], Last: last}, &ack); err != nil {
+		if err := r.DoQuery(ctx, 1024, PushPayloadPart{ID: id, Seqno: seq, Data: data, Last: last}, &ack); err != nil {
 			return err
 		}
 		if !ack.Ready {

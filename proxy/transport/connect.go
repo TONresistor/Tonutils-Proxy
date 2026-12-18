@@ -273,9 +273,10 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 			defer flight.release()
 		}
 		defer download.Close()
+		size := int32(_ChunkSize)
 		for seq := int32(0); ; seq++ {
 			var part PayloadPart
-			err := prepared.client.DoQuery(ctx, _RLDPMaxAnswerSize, GetNextPayloadPart{ID: id, Seqno: seq, MaxChunkSize: _ChunkSize}, &part)
+			err := prepared.client.DoQuery(ctx, quicPartLimit(size), GetNextPayloadPart{ID: id, Seqno: seq, MaxChunkSize: size}, &part)
 			if err != nil {
 				_ = download.CloseWithError(err)
 				closeTunnel()
@@ -287,6 +288,9 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 			}
 			if part.IsLast {
 				return
+			}
+			if flight != nil {
+				size = nextQUICChunk(size, len(part.Data))
 			}
 		}
 	}()
