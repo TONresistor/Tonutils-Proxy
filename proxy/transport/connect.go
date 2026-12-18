@@ -137,6 +137,7 @@ func (t *Transport) Connect(ctx context.Context, host, authority string) (*Tunne
 		return nil, fmt.Errorf("CONNECT requires an ADNL site")
 	}
 	selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, true)
+	logHTTPTransport(host, http.MethodConnect, selected)
 	id := make([]byte, 32)
 	if _, err = rand.Read(id); err != nil {
 		if flight != nil {

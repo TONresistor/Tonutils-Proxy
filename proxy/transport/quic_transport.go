@@ -308,7 +308,7 @@ func (t *Transport) watchQUIC(ctx context.Context, info *rldpInfo, generation ui
 		if err != nil {
 			info.retryQUICAt = time.Now().Add(_QUICRetryDelay)
 			info.mx.Unlock()
-			log.Debug().Err(err).Str("address", addr).Msg("failed to dial QUIC, using RLDP")
+			log.Debug().Err(err).Str("address", addr).Msg("failed to dial QUIC, using RLDP2")
 			continue
 		}
 		info.quicClient = use.client
@@ -566,6 +566,7 @@ func (r *quicRequest) readResponsePart(ctx context.Context, req GetNextPayloadPa
 		if v.err != nil {
 			return PayloadPart{}, r, fmt.Errorf("QUIC read: %v; RLDP2 recovery: %w", err, v.err)
 		}
+		log.Debug().Str("transport", "rldp2").Int32("seqno", req.Seqno).Msg("Resumed QUIC response")
 		return v.part, v.peer, nil
 	case <-ctx.Done():
 		return PayloadPart{}, r, ctx.Err()

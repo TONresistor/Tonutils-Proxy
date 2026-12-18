@@ -254,7 +254,7 @@ func TestBuildRLDPRequestSignalsKnownAndStreamingBodies(t *testing.T) {
 		Body:          io.NopCloser(strings.NewReader("abc")),
 		ContentLength: 3,
 	}
-	knownRequest := buildRLDPRequest(make([]byte, 32), "site.ton", known)
+	knownRequest := buildHTTPRequest(make([]byte, 32), "site.ton", known)
 	if got := requestHeader(knownRequest, "Content-Length"); got != "3" {
 		t.Fatalf("unexpected content length %q", got)
 	}
@@ -265,7 +265,7 @@ func TestBuildRLDPRequestSignalsKnownAndStreamingBodies(t *testing.T) {
 	streaming := known.Clone(context.Background())
 	streaming.Body = io.NopCloser(strings.NewReader("abc"))
 	streaming.ContentLength = -1
-	streamingRequest := buildRLDPRequest(make([]byte, 32), "site.ton", streaming)
+	streamingRequest := buildHTTPRequest(make([]byte, 32), "site.ton", streaming)
 	if got := requestHeader(streamingRequest, "Transfer-Encoding"); got != "chunked" {
 		t.Fatalf("unexpected transfer encoding %q", got)
 	}
@@ -276,7 +276,7 @@ func TestBuildRLDPRequestSignalsKnownAndStreamingBodies(t *testing.T) {
 	empty := known.Clone(context.Background())
 	empty.Body = http.NoBody
 	empty.ContentLength = 0
-	emptyRequest := buildRLDPRequest(make([]byte, 32), "site.ton", empty)
+	emptyRequest := buildHTTPRequest(make([]byte, 32), "site.ton", empty)
 	if requestHeader(emptyRequest, "Content-Length") != "" || requestHeader(emptyRequest, "Transfer-Encoding") != "" {
 		t.Fatal("empty request advertised a payload")
 	}
@@ -328,7 +328,7 @@ func TestFetchRLDPPayloadWaitsForPreviousContinuationRelease(t *testing.T) {
 	response := &http.Response{Trailer: make(http.Header)}
 	done := make(chan error, 1)
 	go func() {
-		err := fetchRLDPPayload(context.Background(), &continuationTestRLDP{releaseWait: _RLDPContinuationDelay * 3 / 4}, make([]byte, 32), response, stream, _RLDPContinuationDelay)
+		err := fetchResponsePayload(context.Background(), &continuationTestRLDP{releaseWait: _RLDPContinuationDelay * 3 / 4}, make([]byte, 32), response, stream, _RLDPContinuationDelay)
 		if err != nil {
 			_ = stream.Close()
 		}
@@ -866,7 +866,7 @@ func TestResolveDomainExhausted(t *testing.T) {
 
 func TestHTTPBodyReturnsFirstPart(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://example.ton/", nil)
-	resp, err := (&Transport{}).doRldpHttp(&continuationTestRLDP{}, req.Host, req)
+	resp, err := (&Transport{}).doHTTPRequest(&continuationTestRLDP{}, req.Host, req)
 	if err != nil {
 		t.Fatal(err)
 	}

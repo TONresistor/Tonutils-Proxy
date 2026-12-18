@@ -52,7 +52,7 @@ func TestQUICPayloadContinuationsDoNotWaitForRLDPDelay(t *testing.T) {
 	go func() {
 		// This delay belongs to RLDP's continuation release. A QUIC stream must
 		// complete independently of it, including after the first payload part.
-		err := fetchRLDPPayload(ctx, flight, id, response, stream, time.Hour)
+		err := fetchResponsePayload(ctx, flight, id, response, stream, time.Hour)
 		if err != nil {
 			_ = stream.Close()
 		}

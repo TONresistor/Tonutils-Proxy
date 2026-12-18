@@ -172,7 +172,7 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 		strings.HasSuffix(req.Host, ".t.me") || strings.HasSuffix(req.Host, ".bag") ||
 		strings.HasSuffix(urlHost, ".adnl") || strings.HasSuffix(urlHost, ".bag")
 	if tonSite {
-		log.Debug().Str("method", req.Method).Str("url", req.URL.String()).Msg("over rldp")
+		log.Debug().Str("method", req.Method).Str("host", host).Msg("over TON")
 		// proxy requests to ton using special client
 		c = client
 	} else {
@@ -187,12 +187,14 @@ func (p *proxy) ServeHTTP(wr http.ResponseWriter, req *http.Request) {
 	resp, err := c.Do(req)
 	if err != nil {
 		text := err.Error()
-		if strings.Contains(text, "context deadline exceeded") {
+		if tonSite && strings.Contains(text, "context deadline exceeded") {
 			http.Error(wr, "TON Site "+req.URL.Host+" is not responding.", http.StatusBadGateway)
+		} else if tonSite {
+			http.Error(wr, "TON Proxy Error:\n"+text, http.StatusBadGateway)
 		} else {
-			http.Error(wr, "RLDP Proxy Error:\n"+text, http.StatusBadGateway)
+			http.Error(wr, "HTTP Proxy Error:\n"+text, http.StatusBadGateway)
 		}
-		log.Warn().Str("err", text).Str("method", req.Method).Msg("RLDP request failed")
+		log.Warn().Str("err", text).Str("method", req.Method).Msg("HTTP request failed")
 		return
 	}
 	defer resp.Body.Close()
@@ -590,7 +592,7 @@ func RunProxyWithConfig(closerCtx context.Context, addr string, adnlKey ed25519.
 		State: "Initializing RLDP...",
 	})
 
-	log.Info().Msg("Initializing RLDP transport layer...")
+	log.Info().Msg("Initializing TON transport layer...")
 	_, storageAdnlKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		return fmt.Errorf("failed to generate ed25519 storage adnl key: %w", err)

@@ -1125,7 +1125,8 @@ func (t *Transport) RoundTrip(request *http.Request) (_ *http.Response, err erro
 		if prepared.client != nil {
 			selected, flight := t.selectHTTPClient(site, prepared.rldp, prepared.client, requestHasBody(request))
 			var resp *http.Response
-			resp, err = t.doRldpHttp(selected, host, request)
+			logHTTPTransport(host, request.Method, selected)
+			resp, err = t.doHTTPRequest(selected, host, request)
 			if flight != nil {
 				if err != nil {
 					flight.release()
@@ -1157,6 +1158,7 @@ func (t *Transport) RoundTrip(request *http.Request) (_ *http.Response, err erro
 			continue
 		}
 		var resp *http.Response
+		logHTTPTransport(host, request.Method, nil)
 		resp, err = t.doTorrent(prepared.bag, request, site)
 		if err != nil {
 			if requestErr := request.Context().Err(); requestErr != nil {
@@ -1350,10 +1352,10 @@ func requestHasBody(request *http.Request) bool {
 	return request.Body != nil && request.Body != http.NoBody
 }
 
-func buildRLDPRequest(qid []byte, host string, request *http.Request) Request {
-	rldpHost := request.Host
-	if rldpHost == "" {
-		rldpHost = host
+func buildHTTPRequest(qid []byte, host string, request *http.Request) Request {
+	requestHost := request.Host
+	if requestHost == "" {
+		requestHost = host
 	}
 
 	req := Request{
@@ -1361,7 +1363,7 @@ func buildRLDPRequest(qid []byte, host string, request *http.Request) Request {
 		Method:  request.Method,
 		URL:     request.URL.String(),
 		Version: "HTTP/1.1",
-		Headers: []Header{{Name: "Host", Value: rldpHost}},
+		Headers: []Header{{Name: "Host", Value: requestHost}},
 	}
 
 	if requestHasBody(request) {
@@ -1402,14 +1404,29 @@ func (b *payloadResponseBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-func (t *Transport) doRldpHttp(client httpPeer, host string, request *http.Request) (*http.Response, error) {
+func transportName(peer httpPeer) string {
+	switch peer.(type) {
+	case *quicRequest:
+		return "quic"
+	case nil:
+		return "storage"
+	default:
+		return "rldp2"
+	}
+}
+
+func logHTTPTransport(host, method string, peer httpPeer) {
+	log.Debug().Str("transport", transportName(peer)).Str("host", host).Str("method", method).Msg("HTTP transport selected")
+}
+
+func (t *Transport) doHTTPRequest(client httpPeer, host string, request *http.Request) (*http.Response, error) {
 	qid := make([]byte, 32)
 	_, err := rand.Read(qid)
 	if err != nil {
 		return nil, err
 	}
 
-	req := buildRLDPRequest(qid, host, request)
+	req := buildHTTPRequest(qid, host, request)
 
 	var wireRequest tl.Serializable = req
 	queryCtx := request.Context()
@@ -1489,7 +1506,7 @@ func (t *Transport) doRldpHttp(client httpPeer, host string, request *http.Reque
 			}
 		default:
 		}
-		return nil, fmt.Errorf("failed to query HTTP peer: %w", err)
+		return nil, fmt.Errorf("failed to query HTTP peer over %s: %w", transportName(client), err)
 	}
 
 	httpResp := &http.Response{
@@ -1538,9 +1555,9 @@ func (t *Transport) doRldpHttp(client httpPeer, host string, request *http.Reque
 			if flight != nil {
 				defer flight.release()
 			}
-			if err := fetchRLDPPayload(ctx, client, qid, httpResp, dr, _RLDPContinuationDelay); err != nil {
+			if err := fetchResponsePayload(ctx, client, qid, httpResp, dr, _RLDPContinuationDelay); err != nil {
 				_ = dr.Close()
-				log.Warn().Err(err).Str("host", host).Msg("RLDP payload stream failed")
+				log.Warn().Err(err).Str("host", host).Msg("Response stream failed")
 			}
 		}()
 	} else {
@@ -1555,7 +1572,7 @@ func (t *Transport) doRldpHttp(client httpPeer, host string, request *http.Reque
 	return httpResp, nil
 }
 
-func fetchRLDPPayload(ctx context.Context, client httpPeer, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
+func fetchResponsePayload(ctx context.Context, client httpPeer, qid []byte, httpResp *http.Response, dr *dataStreamer, continuationDelay time.Duration) error {
 	chunkSize := int32(_ChunkSize * 100)
 	maxAnswerSize := uint64(_RLDPMaxAnswerSize * 1000)
 	flight, quic := client.(*quicRequest)
@@ -1585,7 +1602,7 @@ func fetchRLDPPayload(ctx context.Context, client httpPeer, qid []byte, httpResp
 			err = client.DoQuery(ctx, maxAnswerSize, query, &part)
 		}
 		if err != nil {
-			return fmt.Errorf("failed to fetch payload continuation %d: %w", seqno, err)
+			return fmt.Errorf("failed to fetch response part %d over %s: %w", seqno, transportName(client), err)
 		}
 
 		for _, tr := range part.Trailer {
