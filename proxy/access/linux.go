@@ -2,7 +2,6 @@
 
 package access
 
-import "C"
 import (
 	"errors"
 )
